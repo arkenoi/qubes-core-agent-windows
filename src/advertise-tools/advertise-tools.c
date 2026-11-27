@@ -124,7 +124,15 @@ BOOL CheckGuiAgentPresence(void)
     return PathFileExists(serviceFilePath);
 }
 
-BOOL NotifyDom0(void)
+// Bound on qrexec-client-vm in the gui-only advertise below. It returns as soon as the request is
+// on the local qrexec-agent's trigger pipe, so this only detects a client that never returns.
+#define NOTIFY_CLIENT_WAIT_MS ((DWORD)60 * 1000)
+
+// exitCode NULL: fire and forget, as every normal boot does. exitCode set: wait (bounded) for
+// qrexec-client-vm and return its exit code there - 0 means the local agent took the request,
+// WAIT_TIMEOUT means the client did not return within the bound. Neither says dom0 applied it:
+// nothing in the guest can see that (docs/ADR-boot.md 2 rule 5).
+BOOL NotifyDom0(OUT DWORD *exitCode OPTIONAL)
 {
     STARTUPINFO si = { 0 };
     PROCESS_INFORMATION pi;
@@ -172,7 +180,21 @@ BOOL NotifyDom0(void)
         return FALSE;
     }
 
-    /* fire and forget */
+    if (exitCode)
+    {
+        DWORD wait = WaitForSingleObject(pi.hProcess, NOTIFY_CLIENT_WAIT_MS);
+        if (wait == WAIT_OBJECT_0)
+        {
+            if (!GetExitCodeProcess(pi.hProcess, exitCode))
+                *exitCode = GetLastError();
+        }
+        else
+        {
+            *exitCode = (wait == WAIT_TIMEOUT) ? WAIT_TIMEOUT : GetLastError();
+            LogError("qrexec-client-vm (qubes.NotifyTools) did not return within %lu ms (wait 0x%lx)", NOTIFY_CLIENT_WAIT_MS, wait);
+        }
+    }
+    /* otherwise fire and forget */
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
 
@@ -298,6 +320,66 @@ static void WaitForUserLogon(OUT char **userName)
         DestroyWindow(window);
 }
 
+// ONE BOOT, GUI ONLY (docs/ADR-boot.md 2 rule 5, WIN11CLEANSHUTDOWNSPIN). The installer creates this
+// key REG_OPTION_VOLATILE right before it starts QrexecAgent for the -Auto -RebootAtEnd power-off, so it
+// exists only in that boot: the kernel drops it at shutdown and the next boot advertises in full. Its
+// whole job is that dom0 holds gui=1 / gui-emulated=0 BEFORE the next boot, which is our gui-agent's
+// first, so that boot gets no stub-domain viewer and no hand-over (qvm_start_daemon.py:783-789,
+// :748-754). qrexec is NOT advertised here: qrexec=1 fires template-postinstall, an incoming
+// qvm-sync-appmenus call into a guest that powers off seconds later. default-user is not needed and
+// would need the logon this stage never waits for (it runs from an ONSTART task as SYSTEM).
+#define GUI_ONLY_KEY L"SOFTWARE\\Invisible Things Lab\\Qubes Tools\\AdvertiseGuiOnly"
+#define GUI_ONLY_RESULT L"Result"
+
+static DWORD AdvertiseGuiOnly(HKEY key, BOOL guiAgentPresent)
+{
+    DWORD result = ERROR_SUCCESS;
+    qdb_handle_t qdb = NULL;
+
+    LogInfo("gui-only advertise (this boot only): dom0 is told gui=1 gui-emulated=0, qrexec is left to the next boot");
+    if (!guiAgentPresent)
+    {
+        result = ERROR_FILE_NOT_FOUND;
+        LogError("gui-only advertise refused: gui-agent.exe is not installed, so there is no gui=1 to tell dom0");
+        goto record;
+    }
+    qdb = qdb_open(NULL);
+    if (!qdb)
+    {
+        result = GetLastError();
+        if (result == ERROR_SUCCESS)
+            result = ERROR_GEN_FAILURE; // a failure must never read as Result 0
+        win_perror("qdb_open (gui-only advertise)");
+        goto record;
+    }
+    if (!QdbWrite(qdb, QDB_PATH_PREFIX "os", "Windows")
+        || !QdbWrite(qdb, QDB_PATH_PREFIX "gui", "1")
+        || !QdbWrite(qdb, QDB_PATH_PREFIX "gui-emulated", "0"))
+    {
+        result = ERROR_WRITE_FAULT;
+        LogError("gui-only advertise: a /qubes-tools write failed, dom0 is not notified");
+        goto record;
+    }
+    if (!NotifyDom0(&result))
+    {
+        result = ERROR_GEN_FAILURE; // NotifyDom0 logged the cause
+        goto record;
+    }
+
+record:
+    {
+        LSTATUS st = RegSetValueExW(key, GUI_ONLY_RESULT, 0, REG_DWORD, (const BYTE *)&result, sizeof(result));
+        if (st != ERROR_SUCCESS)
+            win_perror2(st, "RegSetValueExW(AdvertiseGuiOnly\\Result)");
+        else
+            LogInfo("gui-only advertise result %lu recorded for the installer", result);
+    }
+    if (qdb)
+        qdb_close(qdb);
+    RegCloseKey(key);
+    return result;
+}
+
 int wmain(int argc, WCHAR *argv[])
 {
     qdb_handle_t qdb = NULL;
@@ -323,6 +405,23 @@ int wmain(int argc, WCHAR *argv[])
     else
     {
         guiAgentPresent = CheckGuiAgentPresence();
+    }
+
+    if (qrexecAgentPresent)
+    {
+        HKEY guiOnly = NULL;
+        LSTATUS st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, GUI_ONLY_KEY, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &guiOnly);
+        if (st == ERROR_SUCCESS)
+            return (int)AdvertiseGuiOnly(guiOnly, guiAgentPresent);
+        // FAIL CLOSED. The key exists only in a boot that asked for gui-only, so anything but "not
+        // found" means the request may stand: advertising qrexec=1 here would put dom0's
+        // template-postinstall call into that boot, which is what the request exists to prevent.
+        if (st != ERROR_FILE_NOT_FOUND)
+        {
+            win_perror2(st, "RegOpenKeyExW(AdvertiseGuiOnly)");
+            LogError("the gui-only marker is unreadable, so nothing is advertised in this boot");
+            return (int)st;
+        }
     }
 
     // advertise tools presence
@@ -384,7 +483,7 @@ int wmain(int argc, WCHAR *argv[])
         goto cleanup;
     }
 
-    if (!NotifyDom0())
+    if (!NotifyDom0(NULL))
     {
         /* error already reported */
         goto cleanup;
