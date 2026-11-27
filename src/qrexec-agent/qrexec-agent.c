@@ -1768,6 +1768,7 @@ DWORD WINAPI PipeClientThread(PVOID param)
     DWORD status = ERROR_OUTOFMEMORY;
     PSERVICE_REQUEST context;
     size_t stringSize;
+    BOOL clientDisconnected = FALSE;
 
     context = malloc(sizeof(SERVICE_REQUEST));
     if (!context)
@@ -1930,7 +1931,7 @@ DWORD WINAPI PipeClientThread(PVOID param)
         context->UserName, context->CommandLine, requestId);
 
     QpsDisconnectClient(ctx->server, ctx->id);
-
+    clientDisconnected = TRUE;
 
     // MSG_TRIGGER_SERVICE4: fixed part + NUL-terminated service name. The source domain stays EMPTY, exactly as
     // upstream's qrexec-client-vm sends it unless a source qube is given.
@@ -1984,6 +1985,12 @@ cleanup:
 
     }
 
+    // The pipe client is released on every path (AUDIT-qrexec 7.3): a request that fails before it
+    // is forwarded does not leave its client object, queues and lock behind, nor - once the reader
+    // only takes what its queue has room for (#20) - a reader that waits for room for ever.
+    if (!clientDisconnected)
+        QpsDisconnectClient(ctx->server, ctx->id);
+
     free(ctx);
     return status;
 }
@@ -2011,6 +2018,11 @@ void ClientConnectedCallback(PIPE_SERVER server, LONGLONG id, PVOID context)
     if (!clientThread)
     {
         win_perror("create client thread");
+        // No thread will serve or release this client, so it is released here (AUDIT-qrexec 7.3).
+        // This runs on the pipe server's per-client handshake thread, not its accept loop, and outside
+        // the server lock, as every connect callback does.
+        QpsDisconnectClient(server, id);
+        free(ctx);
         return;
     }
     CloseHandle(clientThread);
