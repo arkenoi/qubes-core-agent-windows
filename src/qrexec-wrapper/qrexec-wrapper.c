@@ -52,6 +52,10 @@
 
 static CRITICAL_SECTION g_VchanCs;
 
+// Set when a write to the child's stdin fails. The pipe is closed at that point, and from then on the
+// event loop looks at the child's exit before it serves the vchan (AUDIT-qrexec #1).
+static BOOL g_StdinWriteFailed = FALSE;
+
 // CONSOLE-CONTROL SHUTDOWN (2026-09-29). Measured during a Windows 11 reinstall: two live wrappers were ended with
 // STATUS_CONTROL_C_EXIT by the MSI's Restart Manager, five seconds after the installer had stopped QrexecAgent -
 // wrappers outlive the agent (one was held open by a detached child that inherited its pipes). Without a handler,
@@ -1165,12 +1169,24 @@ DWORD HandleRemoteData(
 
     if (header->type != MSG_DATA_STDERR)
     {
-        assert(child->Stdin.WriteEndpoint);
-        LogVerbose("writing %d bytes of inbound data to child", header->len);
-        if (!QioWriteBuffer(child->Stdin.WriteEndpoint, buffer, header->len))
+        if (!child->Stdin.WriteEndpoint)
         {
-            status = win_perror("writing stdin data");
-            goto cleanup;
+            // The child's stdin is closed - by the peer's end-of-file or by a failed write below - so
+            // what still arrives for it has nowhere to go.
+            LogDebug("discarding %u bytes of inbound data: the child's stdin is closed", header->len);
+        }
+        else
+        {
+            LogVerbose("writing %d bytes of inbound data to child", header->len);
+            if (!QioWriteBuffer(child->Stdin.WriteEndpoint, buffer, header->len))
+            {
+                // The child has closed its stdin or has exited. That ends its input, not the call: its
+                // output and its exit code still have to reach the peer. Stdin is closed here, and the
+                // event loop goes on to the child's exit.
+                win_perror("writing stdin data");
+                ClosePipe(&child->Stdin);
+                g_StdinWriteFailed = TRUE;
+            }
         }
     }
     else
@@ -1985,7 +2001,13 @@ DWORD EventLoop(
     while (run)
     {
         LogVerbose("waiting");
-        signaled = WaitForMultipleObjects(g_StopEvent ? 3 : 2, waitObjects, FALSE, INFINITE) - WAIT_OBJECT_0;
+        // After a failed stdin write the child's exit is looked at first. The vchan's event is the
+        // lower index of the wait below, so a peer that keeps sending input would win every wait and
+        // the exit arm, which delivers the output and the exit code, would not be reached.
+        if (g_StdinWriteFailed && WaitForSingleObject(child->Process, 0) == WAIT_OBJECT_0)
+            signaled = 1;
+        else
+            signaled = WaitForMultipleObjects(g_StopEvent ? 3 : 2, waitObjects, FALSE, INFINITE) - WAIT_OBJECT_0;
 
         status = ERROR_INVALID_FUNCTION;
 
