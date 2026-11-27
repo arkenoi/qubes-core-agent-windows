@@ -1173,11 +1173,15 @@ DWORD HandleRemoteData(
 
     if (header->type != MSG_DATA_STDERR)
     {
-        if (g_StdinWriteFailed)
+        if (g_StdinWriteFailed || !child->Process)
         {
-            // A write to the child's stdin failed and closed it (below), so what still arrives for it
-            // has nowhere to go. Only that failure starts the discard (ADR-qrexec 5).
-            LogDebug("discarding %u bytes of inbound data: a write to the child's stdin failed", header->len);
+            // A write to the child's stdin failed and closed it (below), or the call has no local
+            // program at all (wmain's loop for a "(null)" command line: no child was started, so
+            // child->Process is NULL), so what arrives for it has nowhere to go. It is discarded
+            // before any write is tried. For the second, reading on is how that loop reaches the
+            // exit code behind it (AUDIT-qrexec #26). Only those two start the discard (ADR-qrexec 5).
+            LogDebug("discarding %u bytes of inbound data: %s", header->len,
+                     g_StdinWriteFailed ? L"a write to the child's stdin failed" : L"the call has no local program");
         }
         else
         {
@@ -1186,9 +1190,8 @@ DWORD HandleRemoteData(
             {
                 if (!child->Stdin.WriteEndpoint)
                 {
-                    // No stdin and no failed write: the peer sent data after its own end-of-file, or the
-                    // call has no local program. That ends the call, as it did before AUDIT-qrexec #1. The
-                    // no-local-program loop's discard belongs to #26.
+                    // No stdin and no failed write, with a local program: the peer sent data after its
+                    // own end-of-file. That ends the call, as it did before AUDIT-qrexec #1.
                     status = win_perror("writing stdin data");
                     goto cleanup;
                 }
@@ -2403,8 +2406,18 @@ int wmain(int argc, WCHAR *argv[])
 
             if (!libvchan_is_open(child->Vchan))
             {
+                // A closed vchan is not an empty one: what the peer sent before it closed, its exit
+                // code included, is still in the ring and is read before leaving (AUDIT-qrexec #26,
+                // as EventLoop's DRAIN BEFORE LEAVING does).
+                while (VchanGetReadBufferSize(child->Vchan) > 0)
+                {
+                    if (HandleDataMessage(child) != ERROR_SUCCESS)
+                        break;
+                }
                 LogDebug("vchan closed");
                 status = (DWORD)-1;
+                if (g_exitCodeReceived)
+                    status = ERROR_SUCCESS;
                 break;
             }
 
