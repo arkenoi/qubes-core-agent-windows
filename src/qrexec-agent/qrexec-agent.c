@@ -70,6 +70,13 @@ libvchan_t* g_DaemonVchan;
 // not worth the machinery in a path that has produced two regressions in a week.
 static HANDLE g_VchanRoomEvent = NULL;
 
+// Set by the trigger pipe's accept loop (QpsMainLoopEx) once the pipe exists. The hello branch of
+// WatchForEvents resumes that loop and waits for this before it starts advertise-tools, whose
+// qrexec-client-vm opens the pipe: without the wait that open could arrive first and fail with
+// "not found", and the gui-only advertise or qubes.NotifyTools would be lost for the boot
+// (AUDIT-qrexec #16/#6, found by its audit).
+static HANDLE g_TriggerPipeListening = NULL;
+
 CRITICAL_SECTION g_DaemonCriticalSection;
 CRITICAL_SECTION g_RequestCriticalSection;
 SRWLOCK g_ConnectionsHandlesLock;
@@ -1445,9 +1452,11 @@ DWORD ProcessAutostarts(void);
 /**
  * @brief Vchan event loop.
  * @param stopEvent When this event is signaled, the function should exit.
+ * @param pipeServerThread The trigger pipe's accept thread, created suspended. It is resumed once
+ *                         the control channel is connected and the hello is sent.
  * @return Error code.
  */
-static DWORD WatchForEvents(HANDLE stopEvent)
+static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
 {
     DWORD signaledEvent;
     DWORD status = ERROR_INVALID_FUNCTION;
@@ -1645,6 +1654,35 @@ static DWORD WatchForEvents(HANDLE stopEvent)
 
                 daemonConnected = TRUE;
                 LeaveCriticalSection(&g_DaemonCriticalSection);
+
+                // The trigger pipe opens here and not earlier (AUDIT-qrexec #16, #6): the control channel
+                // is connected and the hello is in its ring, so a request made inside the qube can neither
+                // precede the hello nor find no channel to be forwarded on. Until this point the pipe does
+                // not exist and a caller's connect fails with ERROR_FILE_NOT_FOUND. A resume that fails
+                // leaves it that way: callers keep failing visibly and calls from dom0 are still served.
+                // daemonConnected is never cleared, so this runs once.
+                if (ResumeThread(pipeServerThread) == (DWORD)-1)
+                {
+                    LogError("trigger pipe not opened: ResumeThread failed (error 0x%lx); calls made inside the qube keep failing",
+                        GetLastError());
+                }
+                else
+                {
+                    // advertise-tools, started below, opens this pipe through qrexec-client-vm. It is
+                    // started only once the pipe exists, the accept loop has ended or a stop is asked
+                    // for. No time limit: the loop creates the pipe as its first step.
+                    HANDLE pipeWait[3] = { g_TriggerPipeListening, pipeServerThread, stopEvent };
+                    DWORD pipeWaited = WaitForMultipleObjects(stopEvent ? 3 : 2, pipeWait, FALSE, INFINITE);
+                    if (pipeWaited == WAIT_OBJECT_0)
+                        LogInfo("hello sent to the daemon: the trigger pipe is open for calls made inside the qube");
+                    else if (pipeWaited == WAIT_OBJECT_0 + 1)
+                        LogError("trigger pipe not opened: its accept loop ended (its error is logged above); calls made inside the qube keep failing");
+                    else if (pipeWaited == WAIT_OBJECT_0 + 2)
+                        LogInfo("stop requested before the trigger pipe opened");
+                    else
+                        LogError("the wait for the trigger pipe failed (wait result 0x%lx, error 0x%lx); advertise-tools is started anyway",
+                            pipeWaited, GetLastError());
+                }
 
                 // advertise tools presence to dom0 by writing appropriate entries to qubesdb
                 // it waits for user logon (event-driven, WTSRegisterSessionNotification).
@@ -2047,7 +2085,7 @@ DWORD WINAPI PipeServerThread(PVOID param)
 {
     // only returns on error
     LogVerbose("start");
-    return QpsMainLoop((PIPE_SERVER)param);
+    return QpsMainLoopEx((PIPE_SERVER)param, g_TriggerPipeListening);
 }
 
 /**
@@ -2152,7 +2190,19 @@ DWORD WINAPI ServiceExecutionThread(void* param)
 
     LogVerbose("pipe server: %p", pipeServer);
 
-    pipeServerThread = CreateThread(NULL, 0, PipeServerThread, pipeServer, 0, NULL);
+    // The accept thread is created suspended, so the trigger pipe does not exist yet: a caller
+    // inside the qube is not accepted before the control channel is connected and the hello is
+    // sent. WatchForEvents resumes the thread at that point. A stop before then ends it with the
+    // wait and the kill below, as it ends a running one.
+    // The accept loop sets g_TriggerPipeListening once the pipe exists; WatchForEvents waits for it
+    // before starting advertise-tools. Manual reset: it stays set once the pipe exists.
+    g_TriggerPipeListening = CreateEvent(NULL, TRUE, FALSE, NULL);
+    if (!g_TriggerPipeListening)
+    {
+        status = GetLastError();
+        return win_perror2(status, "create trigger pipe event");
+    }
+    pipeServerThread = CreateThread(NULL, 0, PipeServerThread, pipeServer, CREATE_SUSPENDED, NULL);
     if (!pipeServerThread)
     {
         status = GetLastError();
@@ -2161,7 +2211,7 @@ DWORD WINAPI ServiceExecutionThread(void* param)
 
     LogVerbose("pipe thread: %p, entering loop", pipeServerThread);
 
-    status = WatchForEvents(ctx->StopEvent);
+    status = WatchForEvents(ctx->StopEvent, pipeServerThread);
     if (ERROR_SUCCESS != status)
         LogDebug("WatchForEvents failed");
 
