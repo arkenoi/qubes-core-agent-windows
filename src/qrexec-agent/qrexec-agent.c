@@ -522,13 +522,11 @@ static DWORD register_vchan_connection(HANDLE handle, int domain, int port)
     }
     ReleaseSRWLockExclusive(&g_ConnectionsHandlesLock);
 
-    // EXHAUSTION IS NOW A FAILURE, not a log line. This used to be `// FIXME: error`: the table
-    // was full, the caller was never told, and the wrapper ran UNTRACKED - its handle never
-    // entered the wait set, so release_connection could never run for it and dom0 never got its
-    // MSG_CONNECTION_TERMINATED. Returning the error makes the exec fail visibly on the one call
-    // that cannot be tracked, instead of silently degrading the whole subsystem.
-    // The handle is closed because nothing will ever wait on it; the process keeps running, which
-    // is the same as before - what changes is that we no longer leak the reference as well.
+    // The table is full. The wrapper is already running and serves its call UNTRACKED: its handle
+    // never enters the wait set, so release_connection never runs for it and dom0 gets no
+    // MSG_CONNECTION_TERMINATED for this connection. The error tells the caller, which logs the
+    // call and keeps serving the others (AUDIT-qrexec #3). The handle is closed because nothing
+    // will ever wait on it.
     LogError("No free slot for child %p (connection to %d:%d) - %d of %d slots in use",
         handle, domain, port, used, MAX_FDS);
     CloseHandle(handle);
@@ -1192,7 +1190,13 @@ DWORD HandleServiceConnect(IN const struct msg_header* header)
 
     status = StartChild(params->connect_domain, params->connect_port, context->UserName, context->CommandLine, TRUE, TRUE, TRUE);
     if (ERROR_SUCCESS != status)
+    {
         win_perror("StartChild");
+        // A wrapper that cannot be started fails this call only. One that is started but
+        // cannot be tracked serves its call untracked. Either way it is logged and the loop
+        // keeps serving; nothing is sent to the daemon for it (AUDIT-qrexec #3).
+        status = ERROR_SUCCESS;
+    }
     // (FindServiceRequest already unlinked it: this thread owns it and frees it below)
 
 cleanup:
@@ -1346,7 +1350,13 @@ static DWORD HandleExec(IN const struct msg_header* header, BOOL piped)
         // Start the wrapper that will take care of data vchan, launch the child and redirect child's IO to data vchan if piped==TRUE.
         status = StartChild(exec->connect_domain, exec->connect_port, userName, commandLine, FALSE, piped, interactive);
         if (ERROR_SUCCESS != status)
+        {
             LogError("StartChild(%s) failed", commandLine);
+            // A wrapper that cannot be started fails this call only. One that is started but
+            // cannot be tracked serves its call untracked. Either way it is logged and the loop
+            // keeps serving; nothing is sent to the daemon for it (AUDIT-qrexec #3).
+            status = ERROR_SUCCESS;
+        }
     }
     else
     {
