@@ -44,13 +44,47 @@
 #include <exec.h>
 #include <qubes-io.h>
 
-// How long to wait for the stdout/stderr pumps to DRAIN after the child exits, before the exit
-// code goes out and the peer closes the vchan. This is a hang backstop only - it is NOT a normal
-// completion path, and reaching it means the transfer was truncated (see EventLoop). It replaces a
-// 1000 ms wait that was routinely hit by ordinary transfers and silently shortened them.
+// How long the DRAIN after the child exits waits with no output moving before the exit code goes
+// out and the peer closes the vchan. It runs from the later of the drain's start and the last time the
+// peer was seen to take output out of the ring (g_LastPeerTookTick, AUDIT-qrexec #4). So it is an idle
+// limit and not a bound on the drain: output the peer keeps taking, however slowly, keeps the drain
+// going. Output that only found room in the ring counts for nothing, so a peer that takes nothing for
+// this long - or is gone with its live flag still set - ends the drain. This is a hang backstop only - it is NOT
+// a normal completion path, and reaching it means the transfer was truncated (see EventLoop). It
+// replaces a 1000 ms wait that was routinely hit by ordinary transfers and silently shortened them.
 #define DRAIN_TIMEOUT_MS (120 * 1000)
 
 static CRITICAL_SECTION g_VchanCs;
+
+// WHAT THE PEER HAS TAKEN OUT OF THE SEND RING, for the drain that follows the child's exit (AUDIT-qrexec
+// #4, owner 2026-11-28: what the peer took, not what was put in the ring). g_RingBytesSent counts every
+// byte this process writes into the data vchan's send ring; g_RingTakenMark is the highest value seen of
+// that count plus the ring's free space. Our own write lowers the free space by exactly what it adds to the
+// count, so the sum grows only when the peer reads. Both are touched only with g_VchanCs held, which every
+// write into the ring holds, so no look sees a write half counted. g_LastPeerTookTick is GetTickCount64 at
+// the last look that saw the sum grow, 0 before the first: the drain ends DRAIN_TIMEOUT_MS after the later
+// of its own start and that. A send that only found room in the ring moves nothing for it, so a peer that
+// takes nothing - killed, or gone with its live flag still set - ends the drain however much is written.
+static LONG64 g_RingBytesSent = 0;
+static LONG64 g_RingTakenMark = 0;
+static volatile LONG64 g_LastPeerTookTick = 0;
+
+// With g_VchanCs held and the send ring's free space just read (VchanGetWriteBufferSize). The first look
+// sets the mark without stamping: there is nothing before it to have been taken.
+static void NotePeerTook(_In_ int freeSpace)
+{
+    LONG64 mark;
+
+    if (freeSpace < 0)
+        return;
+    mark = g_RingBytesSent + freeSpace;
+    if (mark > g_RingTakenMark)
+    {
+        if (g_RingTakenMark != 0)
+            InterlockedExchange64(&g_LastPeerTookTick, (LONG64)GetTickCount64());
+        g_RingTakenMark = mark;
+    }
+}
 
 // Set when a write to the child's stdin fails. The pipe is closed at that point, and from then on the
 // event loop looks at the child's exit before it serves the vchan (AUDIT-qrexec #1).
@@ -59,6 +93,12 @@ static BOOL g_StdinWriteFailed = FALSE;
 // Set by InitVchan when it returns a vchan server that no data client connected to. No hello was
 // sent on it, and wmain goes straight to the cleanup that closes it (AUDIT-qrexec #8).
 static BOOL g_NoDataClient = FALSE;
+
+// Set by EventLoop when the child has exited, before it drains the child's output. The child's stdin
+// is closed at that point, as the Linux agent closes it on the child's exit (libqrexec process_io.c),
+// and input that still arrives is read and discarded until a message cannot be handled or the vchan
+// closes, so a peer that keeps sending does not run out of room in its ring before (AUDIT-qrexec #4).
+static BOOL g_ChildExited = FALSE;
 
 // CONSOLE-CONTROL SHUTDOWN (2026-09-29). Measured during a Windows 11 reinstall: two live wrappers were ended with
 // STATUS_CONTROL_C_EXIT by the MSI's Restart Manager, five seconds after the installer had stopped QrexecAgent -
@@ -755,6 +795,18 @@ DWORD StartChild(
 // vchan-common.c and agent/gui-agent/vchan.c's VCHAN_RESERVE_WAIT_SLICE_MS, where the idiom is proven.
 #define VCHAN_SEND_WAIT_SLICE_MS 100
 
+// The drain's own look at what the peer took (NotePeerTook), from EventLoop's thread. Under g_VchanCs and
+// after the close test, as a sender's look is: a close site raises g_VchanClosing before it takes the lock
+// and then clears child->Vchan under it. Each look also asks the peer to notify its next read
+// (libvchan_buffer_space arms VCHAN_NOTIFY_READ before it reads), which is what wakes the drain for it.
+static void NotePeerTookNow(_In_ const PCHILD_STATE child)
+{
+    EnterCriticalSection(&g_VchanCs);
+    if (!g_VchanClosing && child->Vchan)
+        NotePeerTook(VchanGetWriteBufferSize(child->Vchan));
+    LeaveCriticalSection(&g_VchanCs);
+}
+
 /**
  * @brief Wait until the data vchan has room for @a size bytes; FALSE if it closed first.
  *
@@ -803,11 +855,12 @@ static BOOL VchanWaitForSendSpace(
     // instrument that says whether it worked: timeouts here should now be the peer, not us.
     ULONG wakes = 0;
     ULONG slices = 0;
+    int room;
 
     for (;;)
     {
         // OUR OWN CLOSE FIRST, AND BEFORE ANY RING READ, because this loop RELEASES g_VchanCs while it
-        // waits. Both close sites set g_VchanClosing BEFORE they take g_VchanCs (:2156, :2256) and then
+        // waits. Both close sites set g_VchanClosing BEFORE they take g_VchanCs (both in wmain) and then
         // close the vchan and NULL child->Vchan under it, so a sender that resumes after that close holds
         // a `vchan` argument which has already been freed. Reading the flag touches nothing, while
         // libvchan_is_open and the ring query below both dereference it. That ordering is what makes
@@ -823,7 +876,11 @@ static BOOL VchanWaitForSendSpace(
             goto done;
         }
 
-        if (VchanGetWriteBufferSize(vchan) >= (int)size)
+        // Every look at the room is also a look at what the peer took (NotePeerTook), so a sender
+        // waiting here for a slow peer sees each read the peer makes, once per wake or slice.
+        room = VchanGetWriteBufferSize(vchan);
+        NotePeerTook(room);
+        if (room >= (int)size)
         {
             if (blocked)
                 LogInfo("(%p, %s): ring drained, %Iu bytes can go out whole after %lu wake(s) and "
@@ -945,7 +1002,7 @@ BOOL VchanSendMessage(
     // VchanSendExitCode reads child->Vchan without the lock at all, so between a caller's read and
     // this acquisition wmain's cleanup can have closed the vchan and NULLed child->Vchan - leaving a
     // dangling NON-NULL argument that the assert above passes. Both close sites set g_VchanClosing
-    // BEFORE they take this lock (:2224, :2324), so whenever that has happened the flag is already 1,
+    // BEFORE they take this lock (both in wmain), so whenever that has happened the flag is already 1,
     // and reading it touches nothing. Same rule and same ordering as the wait in
     // VchanWaitForSendSpace. It cannot suppress the exit code: VchanSendExitCode runs at :2036 and
     // :2296, both BEFORE either site raises the flag.
@@ -1012,6 +1069,9 @@ BOOL VchanSendMessage(
         LogError("VchanSendBuffer(header for %s) failed", what);
         goto cleanup;
     }
+    // Counted for NotePeerTook. A write that fails part-way is not counted: the sum then reads
+    // low, which can only hide a read of the peer's, never invent one.
+    g_RingBytesSent += sizeof(header);
 
     status = TRUE;
     if (cbData == 0) // EOF
@@ -1023,6 +1083,7 @@ BOOL VchanSendMessage(
         LogError("VchanSendBuffer(%s) failed", what);
         goto cleanup;
     }
+    g_RingBytesSent += cbData;
     status = TRUE;
 
 cleanup:
@@ -1173,15 +1234,17 @@ DWORD HandleRemoteData(
 
     if (header->type != MSG_DATA_STDERR)
     {
-        if (g_StdinWriteFailed || !child->Process)
+        if (g_StdinWriteFailed || g_ChildExited || !child->Process)
         {
-            // A write to the child's stdin failed and closed it (below), or the call has no local
-            // program at all (wmain's loop for a "(null)" command line: no child was started, so
-            // child->Process is NULL), so what arrives for it has nowhere to go. It is discarded
-            // before any write is tried. For the second, reading on is how that loop reaches the
-            // exit code behind it (AUDIT-qrexec #26). Only those two start the discard (ADR-qrexec 5).
+            // A write to the child's stdin failed and closed it (below), or the child has exited and
+            // EventLoop closed it (AUDIT-qrexec #4), or the call has no local program at all (wmain's
+            // loop for a "(null)" command line: no child was started, so child->Process is NULL). What
+            // arrives for it has nowhere to go, and it is discarded before any write is tried. For the
+            // last, reading on is how that loop reaches the exit code behind it (AUDIT-qrexec #26).
+            // Only those three start the discard (ADR-qrexec 5).
             LogDebug("discarding %u bytes of inbound data: %s", header->len,
-                     g_StdinWriteFailed ? L"a write to the child's stdin failed" : L"the call has no local program");
+                     g_StdinWriteFailed ? L"a write to the child's stdin failed"
+                     : g_ChildExited ? L"the child has exited" : L"the call has no local program");
         }
         else
         {
@@ -2099,9 +2162,9 @@ DWORD EventLoop(
             {
                 // After a failed stdin write, leave once the child has exited: the look before the wait
                 // above then takes the exit arm. This loop does not wait, so without the look a peer that
-                // keeps the ring filled would hold it here, and the exit code with it. The other two loops
-                // over the ring cannot: one reads after the peer's close, and the flag is never set in the
-                // one with no local program.
+                // keeps the ring filled would hold it here, and the exit code with it. The other loops over
+                // the ring cannot: one reads after the peer's close, the flag is never set in the one with
+                // no local program, and the drain's after the child's exit has its own leave test.
                 if (g_StdinWriteFailed && WaitForSingleObject(child->Process, 0) == WAIT_OBJECT_0)
                     break;
                 status = HandleDataMessage(child);
@@ -2166,20 +2229,110 @@ DWORD EventLoop(
             // went unseen, the handler's 3 s ran out, and the process exited through the kernel's cleanup after
             // all. So wait on whichever i/o threads are still running plus the stop event, dropping each thread
             // as it finishes (a signalled handle left in the set would make the wait return at once forever).
+            //
+            // INPUT ENDS WITH THE CHILD, AND THE DRAIN KEEPS READING IT (AUDIT-qrexec #4). The Linux
+            // agent closes the child's stdin on SIGCHLD and goes on reading the vchan, discarding
+            // what arrives (libqrexec process_io.c, remote.c). This drain used not to read at all.
+            // A peer still sending input then filled its ring; one whose own program writes before
+            // it reads stopped taking our output, and both sides waited for each other. Here the same
+            // is done: stdin is closed, so nothing is written to a child that is gone, and the drain
+            // reads at the top of every pass, the first one included. A ring that was already full
+            // when the child exited has no wake left to come, so waiting for one would not do.
+            ClosePipe(&child->Stdin);
+            g_ChildExited = TRUE;
+            BOOL readInput = TRUE;
             BOOL stdoutDone = FALSE, stderrDone = FALSE, stopped = FALSE;
-            ULONGLONG drainEnd = GetTickCount64() + DRAIN_TIMEOUT_MS;
+            // A LOOK BEFORE THE CLOCK STARTS (AUDIT-qrexec #4). What the peer took before the drain - the
+            // hello, output it read after a sender's last look - goes into the mark here and is stamped,
+            // if at all, no later than drainStart, which is read after it, so it cannot move the deadline:
+            // without this look the drain's first one stamped that old read with its own time and the
+            // exit code came at 240 s with nothing taken. From here on a rise is a read made during the
+            // drain, and this look has already asked the peer to notify the first one.
+            NotePeerTookNow(child);
+            ULONGLONG drainStart = GetTickCount64();
+            ULONGLONG drainEnd = drainStart + DRAIN_TIMEOUT_MS;
             status = WAIT_OBJECT_0;
             while (!(stdoutDone && stderrDone))
             {
-                HANDLE drain[3];
-                DWORD n = 0, stopIndex;
+                if (readInput)
+                {
+                    while (VchanGetReadBufferSize(child->Vchan) > 0)
+                    {
+                        // Input is discarded (HandleRemoteData, g_ChildExited); the peer's exit code
+                        // and stderr are handled as anywhere else. A message the peer has begun and
+                        // not finished is waited for inside the read, as EventLoop's reads wait, and
+                        // for that time this loop sees no thread end and no stop. A message that
+                        // cannot be handled has been logged by its handler: reading stops, and the
+                        // drain goes on for the output. It still waits on the vchan's event and relays
+                        // it below until the deadline, since the event carries the peer's reads too.
+                        if (HandleDataMessage(child) != ERROR_SUCCESS)
+                        {
+                            readInput = FALSE;
+                            break;
+                        }
+                        // A look per message: a peer that keeps this ring filled holds the drain here
+                        // up to its deadline, and output of ours it took meanwhile would otherwise be
+                        // stamped only by the next look, up to a whole window late.
+                        NotePeerTookNow(child);
+                        // A PEER THAT KEEPS THE RING FILLED MUST NOT HOLD THE DRAIN HERE, as AUDIT-qrexec
+                        // #1 keeps it from holding EventLoop's own read loop: after each message this
+                        // looks at what the wait below is for - a pump's end, a stop, the deadline - and
+                        // goes there once one has come. What is left in the ring is read at the top of
+                        // the next pass. None of the three looks consumes anything: a thread handle
+                        // stays signalled, g_StopEvent is manual-reset, and the deadline is a number.
+                        if (GetTickCount64() >= drainEnd ||
+                            (!stdoutDone && WaitForSingleObject(child->StdoutThread, 0) == WAIT_OBJECT_0) ||
+                            (!stderrDone && WaitForSingleObject(child->StderrThread, 0) == WAIT_OBJECT_0) ||
+                            (g_StopEvent && WaitForSingleObject(g_StopEvent, 0) == WAIT_OBJECT_0))
+                            break;
+                    }
+                    // A closed vchan sends no more wakes, and a pump waiting for room sees the close
+                    // itself on its next slice.
+                    if (readInput && !libvchan_is_open(child->Vchan))
+                        readInput = FALSE;
+                }
+                // A look on every pass, before the wait: a read of the peer's made while this pass read
+                // its input, or before a pump's end woke it, is stamped now and not at the next wake or
+                // the deadline. It also asks for the event the peer's next read raises.
+                NotePeerTookNow(child);
+                HANDLE drain[4];
+                DWORD n = 0, stopIndex, vchanIndex;
                 if (!stdoutDone) drain[n++] = child->StdoutThread;
                 if (!stderrDone) drain[n++] = child->StderrThread;
                 stopIndex = n;
                 if (g_StopEvent) drain[n++] = g_StopEvent;
+                vchanIndex = n;
                 ULONGLONG now = GetTickCount64();
+                // PAST THE DEADLINE THE VCHAN'S EVENT IS LEFT OUT: the wait below then takes no time, and a
+                // peer whose writes signalled the event on every pass would keep the drain from ever reaching
+                // the deadline's test under WAIT_TIMEOUT (AUDIT-qrexec #4). No wake is lost: the event is
+                // auto-reset and stays signalled for the next pass that waits on it, the read at the top of
+                // each pass does not depend on it, and the pumps find room by their own 100 ms slice.
+                // Before the deadline it is waited on whether or not input is still read: it also carries
+                // the peer's reads, which the look right after the wait stamps. With reading stopped nothing
+                // asks for the peer's writes any more, so they raise it at most once.
+                BOOL waitVchan = now < drainEnd;
+                if (waitVchan) drain[n++] = libvchan_fd_for_select(child->Vchan);
                 DWORD left = now >= drainEnd ? 0 : (DWORD)(drainEnd - now);
                 DWORD w = WaitForMultipleObjects(n, drain, FALSE, left);
+                // A look on the vchan's event, which a read of the peer's raises once the look before it
+                // has asked for one, and before the deadline is judged.
+                if (w == WAIT_TIMEOUT || (waitVchan && w == WAIT_OBJECT_0 + vchanIndex))
+                    NotePeerTookNow(child);
+                if (w == WAIT_TIMEOUT)
+                {
+                    // Not a hang while output moves: the deadline runs from the later of the drain's
+                    // start and the last time the peer was seen to take output out of the ring, so the
+                    // exit code does not overtake output still being taken (AUDIT-qrexec #4, owner
+                    // 2026-11-28). Output that only found room in the ring counts for nothing: a peer
+                    // that takes nothing for DRAIN_TIMEOUT_MS ends the drain, as at the parent.
+                    ULONGLONG lastTook = (ULONGLONG)InterlockedCompareExchange64(&g_LastPeerTookTick, 0, 0);
+                    if (lastTook > drainStart && lastTook + DRAIN_TIMEOUT_MS > GetTickCount64())
+                    {
+                        drainEnd = lastTook + DRAIN_TIMEOUT_MS;
+                        continue;
+                    }
+                }
                 if (w == WAIT_TIMEOUT || w == WAIT_FAILED)
                 {
                     status = w;
@@ -2190,6 +2343,15 @@ DWORD EventLoop(
                 {
                     stopped = TRUE;
                     break;
+                }
+                if (waitVchan && idx == vchanIndex)
+                {
+                    // The vchan's event, which carries the pumps' send room as well as inbound data.
+                    // While the drain waits on it, it is the reader the pumps' room waits depend on,
+                    // so the wake is passed on first and unconditionally, as EventLoop's case 0 does.
+                    // The read happens at the top of the next pass.
+                    SetEvent(g_VchanRoomEvent);
+                    continue;
                 }
                 if (drain[idx] == child->StdoutThread) stdoutDone = TRUE;
                 else stderrDone = TRUE;
@@ -2211,8 +2373,11 @@ DWORD EventLoop(
             if (status == WAIT_TIMEOUT)
             {
                 g_exitReason = EXIT_REASON_DRAIN_EXPIRED;
-                LogError("i/o threads did not finish within %lu ms: the peer will close the vchan "
-                         "on the exit code below, so this transfer is TRUNCATED", DRAIN_TIMEOUT_MS);
+                // The window starts again while output moves (AUDIT-qrexec #4), so it expired with
+                // nothing moving for that long; how long the drain ran in all is said as well.
+                LogError("i/o threads did not finish within %lu ms with no output moving (the drain ran %llu ms): "
+                         "the peer will close the vchan on the exit code below, so this transfer is TRUNCATED",
+                         DRAIN_TIMEOUT_MS, GetTickCount64() - drainStart);
             }
             else if (status == WAIT_FAILED)
                 win_perror2(GetLastError(), "wait for i/o threads");
