@@ -1373,6 +1373,11 @@ static DWORD HandleExec(IN const struct msg_header* header, BOOL piped)
         status = ERROR_SUCCESS;
     }
 
+    // QREXEC_REMOTE_DOMAIN is in this process's environment only for the launch above, which is
+    // how the wrapper inherits it. It is removed again here, so that no later wrapper carries
+    // the source domain of this call (AUDIT-qrexec 7.5).
+    SetEnvironmentVariableW(L"QREXEC_REMOTE_DOMAIN", NULL);
+
     free(commandLine);
     free(userName);
     free(exec);
