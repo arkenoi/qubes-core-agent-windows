@@ -1169,17 +1169,25 @@ DWORD HandleRemoteData(
 
     if (header->type != MSG_DATA_STDERR)
     {
-        if (!child->Stdin.WriteEndpoint)
+        if (g_StdinWriteFailed)
         {
-            // The child's stdin is closed - by the peer's end-of-file or by a failed write below - so
-            // what still arrives for it has nowhere to go.
-            LogDebug("discarding %u bytes of inbound data: the child's stdin is closed", header->len);
+            // A write to the child's stdin failed and closed it (below), so what still arrives for it
+            // has nowhere to go. Only that failure starts the discard (ADR-qrexec 5).
+            LogDebug("discarding %u bytes of inbound data: a write to the child's stdin failed", header->len);
         }
         else
         {
             LogVerbose("writing %d bytes of inbound data to child", header->len);
             if (!QioWriteBuffer(child->Stdin.WriteEndpoint, buffer, header->len))
             {
+                if (!child->Stdin.WriteEndpoint)
+                {
+                    // No stdin and no failed write: the peer sent data after its own end-of-file, or the
+                    // call has no local program. That ends the call, as it did before AUDIT-qrexec #1. The
+                    // no-local-program loop's discard belongs to #26.
+                    status = win_perror("writing stdin data");
+                    goto cleanup;
+                }
                 // The child has closed its stdin or has exited. That ends its input, not the call: its
                 // output and its exit code still have to reach the peer. Stdin is closed here, and the
                 // event loop goes on to the child's exit.
@@ -2063,6 +2071,13 @@ DWORD EventLoop(
 
             while (VchanGetReadBufferSize(child->Vchan) > 0)
             {
+                // After a failed stdin write, leave once the child has exited: the look before the wait
+                // above then takes the exit arm. This loop does not wait, so without the look a peer that
+                // keeps the ring filled would hold it here, and the exit code with it. The other two loops
+                // over the ring cannot: one reads after the peer's close, and the flag is never set in the
+                // one with no local program.
+                if (g_StdinWriteFailed && WaitForSingleObject(child->Process, 0) == WAIT_OBJECT_0)
+                    break;
                 status = HandleDataMessage(child);
                 if (status != ERROR_SUCCESS)
                 {
