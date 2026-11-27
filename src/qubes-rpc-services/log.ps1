@@ -1,19 +1,59 @@
-# The documented default, used only when the registry cannot be read. It is the ONE common
-# location's default, not a second place to look: "<systemdrive>\Qubes Logs".
-function QwtDefaultLogDir {
-    if ($env:SystemDrive) { return (Join-Path $env:SystemDrive 'Qubes Logs') }
-    # Non-Windows host: only the offline suites get here.
-    return ([IO.Path]::GetTempPath())
-}
-
-# THE ONE DIRECTORY, for a writer that names its own file (Write-QwtLogLine -Module, the updater's
-# DISM and relay paths). The same rule as LogStart: the registry LogDir, else the documented default.
+# THE ONE DIRECTORY (docs/ADR-logging.md 1), for LogStart and for a writer that names its own file
+# (Write-QwtLogLine -Module, the updater's DISM and relay paths). The rule lives in windows-utils' log.c.
+# This file keeps only its first step - the registry LogDir when that directory exists, the path nearly
+# every call takes, for the cost of a registry read - and ASKS the library for everything after it: the
+# fall-through to Q:\Qubes Logs and then the system drive, and the line that says so. Owner 2026-11-27:
+# ask only on fallback - the call costs ~90 ms in a fresh powershell.exe (measured on win11de-uc), and
+# every PowerShell qrexec service loads this file. $global:QwtLogDirNote is that line, or ''.
 # Never $null - a $null directory made "\name.log" a stray log at the root of the current drive.
 function Get-QwtLogDir {
     $d = $null
-    try { $d = Get-ItemPropertyValue "hklm:\Software\Invisible Things Lab\Qubes Tools" LogDir -ErrorAction Stop } catch { }
-    if (-not $d) { $d = QwtDefaultLogDir }
-    return [string]$d
+    try { $d = [string](Get-ItemPropertyValue "hklm:\Software\Invisible Things Lab\Qubes Tools" LogDir -ErrorAction Stop) } catch { }
+    if ($d -and [IO.Directory]::Exists($d)) { $global:QwtLogDirNote = ''; return $d }
+    $r = QwtAskLogDir
+    $global:QwtLogDirNote = [string]$r.Note
+    return [string]$r.Dir
+}
+
+# ASK windows-utils.dll's LogGetDirectory, once per process. Reflection.Emit's DefinePInvokeMethod, not
+# Add-Type: Add-Type compiles C# in the process, measured at ~280 ms against ~90 ms. PreserveSig, or the
+# runtime reads the DWORD as an HRESULT and every answer is 0 (measured: LogGetLevel read 0 where Add-Type
+# read 3). [NullString]::Value, because PowerShell passes $null to a string parameter as "".
+function QwtAskLogDir {
+    # Get-Variable, not a read: under the installer's Set-StrictMode 1.0 reading the unset cache throws.
+    $cached = Get-Variable -Name QwtLogDirAsked -Scope Global -ValueOnly -ErrorAction SilentlyContinue
+    if ($cached) { return $cached }
+    $r = $null
+    if (-not $env:SystemDrive) {
+        # Non-Windows host: only the offline suites get here, and there is no library to ask.
+        $t = [IO.Path]::GetTempPath()
+        $r = @{ Dir = $t; Note = "LogDir cannot be used and windows-utils cannot be asked on this host - logging to '$t'" }
+    } else {
+        $why = $null
+        try {
+            $asm = [AppDomain]::CurrentDomain.DefineDynamicAssembly((New-Object Reflection.AssemblyName 'QwtLogNative'), 'Run')
+            $tb = $asm.DefineDynamicModule('QwtLogNative').DefineType('QwtLogNative', 'Public,Class,Sealed,Abstract')
+            $m = $tb.DefinePInvokeMethod('LogGetDirectory', 'windows-utils.dll', 'Public,Static,PinvokeImpl', 'Standard', [uint32],
+                [Type[]]@([string], [Text.StringBuilder], [uint32], [Text.StringBuilder], [uint32]), 'Cdecl', 'Unicode')
+            $m.SetImplementationFlags('PreserveSig')
+            $native = $tb.CreateType()
+            $dir = New-Object Text.StringBuilder 32768    # MAX_PATH_LONG
+            $note = New-Object Text.StringBuilder 1024    # LOG_DIR_NOTE_MAX
+            $rc = $native::LogGetDirectory([NullString]::Value, $dir, [uint32]32768, $note, [uint32]1024)
+            if ($rc -eq 0) { $r = @{ Dir = $dir.ToString(); Note = $note.ToString() } }
+            else { $why = "windows-utils found no usable log directory (error $rc): $($note.ToString())" }
+        } catch {
+            $why = "windows-utils LogGetDirectory could not be asked ($($_.Exception.Message))"
+        }
+        if (-not $r) {
+            # THE LIBRARY COULD NOT ANSWER - windows-utils.dll missing, or older than LogGetDirectory. The
+            # rule's last step, said as such in the line this writer puts first.
+            $last = Join-Path $env:SystemDrive 'Qubes Logs'
+            $r = @{ Dir = $last; Note = "$why - logging to '$last'" }
+        }
+    }
+    $global:QwtLogDirAsked = $r
+    return $r
 }
 
 function LogStart {
@@ -22,13 +62,7 @@ function LogStart {
     # $null, "$logDir\$logName" became the RELATIVE "\VMExec.ps1-20261008.log", and the line was
     # written to the ROOT OF THE CURRENT DRIVE - a new stray log outside the one common location,
     # which nothing collects. Measured 2026-10-08 (tools/tests/ps-log-sink-test.ps1).
-    $logDir = $null
-    try { $logDir = Get-ItemPropertyValue "hklm:\Software\Invisible Things Lab\Qubes Tools" LogDir -ErrorAction Stop } catch { }
-    $fellBack = $false
-    if (-not $logDir) {
-        $logDir = QwtDefaultLogDir
-        $fellBack = $true
-    }
+    $logDir = Get-QwtLogDir
     # get the originating script path
     $basePath = (Get-PSCallStack | Where-Object { $_.ScriptName } | Select-Object -Last 1).ScriptName
     $baseName = Split-Path -Leaf -Path $basePath
@@ -57,8 +91,9 @@ function LogStart {
     # SAY IT, once, in the log itself as well as on stderr: a qrexec service's stderr goes back to
     # dom0, but a task-hosted one's is discarded, and a sink that moves or re-levels itself in
     # silence is the same defect as any other quiet fallback here.
-    if ($fellBack) {
-        $m = "qwt log: LogDir is unreadable - this log is at $global:qwtLogPath, NOT in the configured location"
+    # The library's line, as log.c writes it: first in the file, naming every step that failed.
+    if ($global:QwtLogDirNote) {
+        $m = "QWTLOGDIRFALLBACK $global:QwtLogDirNote"
         try { [Console]::Error.WriteLine($m) } catch { }
         LogAppendLine "[$(Get-Date -Format 'yyyyMMdd.HHmmss.fff')-$PID-W] $m"
     }
@@ -125,6 +160,7 @@ function Write-QwtLogLine {
             if (-not (Test-Path -LiteralPath $dir)) { try { $null = New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop } catch { } }
             $path = [IO.Path]::Combine($dir, ("$Module-" + (Get-Date -Format 'yyyyMMdd') + '.log'))
             $script:QwtLogPathByModule[$Module] = $path
+            if ($global:QwtLogDirNote) { $null = QwtAppendLine $path "[$(Get-Date -Format 'yyyyMMdd.HHmmss.fff')-$PID-W] QWTLOGDIRFALLBACK $global:QwtLogDirNote" }
         }
     } else {
         if ($null -eq $global:qwtLogPath) { LogStart }
