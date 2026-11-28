@@ -811,6 +811,20 @@ DWORD StartChild(
                     userName, sessionUser);
             launchUser = NULL;
         }
+        // THE SECOND EXCEPTION: the literal name "user" (owner, 2026-11-28: «ha! so essentially linux templates with
+        // non-standard user are broken? ok, make exception and map "user" as current user. the rest, accepted.»).
+        // dom0 sends that literal on its own (vmupdate --download-only, qube_connection.py:278-284, audit F2), so
+        // it runs as the account signed in to this qube, as the old fallback did - for that one name, exact and
+        // case-sensitive (wcscmp), and for no other. Decided behaviour, so INFO and no dom0 notice. An account
+        // literally named "user" matched above and never gets here; with no one signed in, the logon wait above
+        // has already failed the call ("no user is logged on in this qube after ..."), as for any name.
+        else if (wcscmp(sessionUser, userName) != 0 && wcscmp(userName, L"user") == 0)
+        {
+            LogInfo("requested user 'user' is not the account signed in to this qube ('%s'): '%s' runs as '%s' "
+                    "(the literal name 'user' maps to the signed-in account, owner 2026-11-28)",
+                    sessionUser, commandLine, sessionUser);
+            launchUser = sessionUser;
+        }
         else if (wcscmp(sessionUser, userName) != 0)
         {
             // THE CALLER'S TEXT: the remedy BEFORE the command line, so a long command line is what the 512-byte buffer
