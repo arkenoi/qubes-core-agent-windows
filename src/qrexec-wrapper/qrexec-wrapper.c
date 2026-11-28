@@ -93,7 +93,9 @@ static BOOL g_StdinWriteFailed = FALSE;
 
 // Set when a wait for ring room ended without room (VchanWaitForSendSpace: the peer closed the vchan, a WARNING,
 // or our own close, QGAGOINGDOWN at INFO). A loss after that has no ERROR line of its own, so the exit code's loss
-// lines stay ERROR even after a failed stdin write (QREXECAUDITOUT).
+// lines stay ERROR even after a failed stdin write (QREXECAUDITOUT). Only the peer's close matters there: our own
+// close also sets it, but no exit-code send follows our close - both sends run before either close site raises
+// g_VchanClosing (VchanSendMessage's QGAGOINGDOWN comment).
 static BOOL g_SendRoomWaitFailed = FALSE;
 
 // Set by InitVchan when it returns a vchan server that no data client connected to. No hello was
@@ -2578,6 +2580,9 @@ DWORD EventLoop(
                     // One failed stdin write is one ERROR line, QioWriteBuffer's (QREXECAUDITOUT). After a
                     // failed wait for ring room (a WARNING at most) this stays the ERROR below.
                     LogInfo("sending exit code failed - after the failed write to the child's stdin logged above");
+                else if (g_LossReported)
+                    // VchanSendMessage's "vchan already closed ... still to send" ERROR is this loss's one line.
+                    LogDebug("sending exit code failed - the lost-output line above owns this");
                 else
                     LogError("sending exit code failed");
             }
@@ -2886,7 +2891,11 @@ cleanup:
                     if (g_FailureText[0])
                         VchanSendData(child, (const BYTE *)g_FailureText,
                                       (DWORD)strlen(g_FailureText), PTYPE_STDERR);
-                    VchanSendExitCode(child, status);
+                    // Its result was discarded. The callee logs a WARNING at most when the peer closed while it
+                    // waited for room, and the ERROR "vchan already closed ... still to send" (g_LossReported)
+                    // when the vchan was closed already; this is the ERROR for the first.
+                    if (!VchanSendExitCode(child, status) && !g_LossReported)
+                        LogError("sending exit code (creation status %lu) failed", status);
                 }
             }
             // ALWAYS tear the data vchan down ourselves, open or not. On the ordinary path the peer has
