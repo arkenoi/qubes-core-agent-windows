@@ -758,13 +758,13 @@ DWORD StartChild(
             return ERROR_LOGON_FAILURE;
         }
 
-        // THE SESSION THAT EXISTS IS THE ONLY ONE WE CAN USE, so address it by its real account.
-        // The helper below reuses the console token when the requested name matches the logged-on
-        // one and otherwise calls LogonUser - a path that cannot work here and is now deleted (see
-        // the password note above). dom0 asks for its `default_user`, which is NOT always this
-        // guest's account: the field case (GWeck, 2026-09-10) is a guest whose only account is
-        // named something else entirely, where every launch took the dead path. Say so once, out
-        // loud, and use the account that is actually logged on.
+        // A NAME THAT IS NOT THE SIGNED-IN ACCOUNT IS REFUSED, LOUDLY AND PRECISELY (ADR-windows decision 0, owner
+        // 2026-11-23: «we agreed that if default user mismatches, we emit a loud and precise error and that's it»;
+        // 2026-11-28: «the "other" names must match, as agreed»). The comparison is exact (wcscmp), as in
+        // wait-for-logon: no case-insensitive match and no fallback to the account that is signed in. dom0 asks for
+        // its `default_user`, which is not always this guest's account (GWeck, 2026-09-10); the remedy is dom0's.
+        // "SYSTEM", "root" and "(null)" never get here (NormalizeUserName, and the "(null)" check in main), and a
+        // caller that is not LocalSystem sends no name at all (fix A, ADR-qrexec 7.2).
         if (!sessionUser[0])
         {
             StringCchPrintfA(g_FailureText, RTL_NUMBER_OF(g_FailureText),
@@ -776,10 +776,15 @@ DWORD StartChild(
         }
         if (wcscmp(sessionUser, userName) != 0)
         {
-            LogWarning("requested user '%s' is not the account logged on interactively ('%s') - "
-                       "running in the session that exists; dom0's default_user does not match this "
-                       "guest's account", userName, sessionUser);
-            launchUser = sessionUser;
+            StringCchPrintfA(g_FailureText, RTL_NUMBER_OF(g_FailureText),
+                             "qrexec-wrapper: '%S' was not started: it was asked for as '%S', and the account "
+                             "signed in to this qube is '%S'. It is not run as another account. Set the qube's "
+                             "default_user in dom0 to the Windows account: qvm-prefs <qube> default_user %S\r\n",
+                             commandLine, userName, sessionUser, sessionUser);
+            LogError("requested user '%s' is not the account signed in to this qube ('%s'): service '%s' is not "
+                     "started. Set the qube's default_user in dom0 to the Windows account "
+                     "(qvm-prefs <qube> default_user %s)", userName, sessionUser, commandLine, sessionUser);
+            return ERROR_NO_SUCH_LOGON_SESSION;
         }
     }
 
