@@ -1199,6 +1199,19 @@ BOOL VchanSendMessage(
         else if (messageType == MSG_DATA_EXIT_CODE && g_exitReason == EXIT_REASON_DRAIN_EXPIRED)
             LogDebug("vchan already closed with %u byte(s) of %s (msg 0x%x) still to send - the "
                 L"truncated-transfer line above already reported this", cbData, what, messageType);
+        // ONE FAILED STDIN WRITE, ONE ERROR LINE (QREXECAUDITOUT, owner: «one»). After a write to the
+        // child's stdin has failed, its ERROR line is already in the log - QioWriteBuffer's
+        // "WriteFile failed with error ...", the one ADR-qrexec 5 keeps - and the exit code that then
+        // finds the vchan closed is told here at INFO. The loss is still latched (g_LossReported), so
+        // the exit path does not report it either. Pending child OUTPUT after a failed stdin write is
+        // not this branch: it stays an ERROR below, with the amount.
+        else if (messageType == MSG_DATA_EXIT_CODE && g_StdinWriteFailed)
+        {
+            g_LossReported = TRUE;
+            LogInfo("vchan already closed with %u byte(s) of %s (msg 0x%x) still to send - that "
+                L"output does not reach the peer; the failed write to the child's stdin is logged above",
+                cbData, what, messageType);
+        }
         else
         {
             // ONE EVENT, ONE LINE. This is the line that REPORTS the loss, with the amount; the
@@ -1416,7 +1429,11 @@ DWORD HandleRemoteData(
                 // The child has closed its stdin or has exited. That ends its input, not the call: its
                 // output and its exit code still have to reach the peer. Stdin is closed here, and the
                 // event loop goes on to the child's exit.
-                win_perror("writing stdin data");
+                // At INFO, with its text (QREXECAUDITOUT, owner: «one»): QioWriteBuffer returns FALSE only
+                // right after its own win_perror("WriteFile"), so this failed write already has its ERROR
+                // line, with the same error code (_win_perror preserves the last error). That line stays,
+                // as ADR-qrexec 5 says. The call-ending path above, with no endpoint, stays an ERROR.
+                LogInfo("writing stdin data failed with error 0x%x", GetLastError());
                 ClosePipe(&child->Stdin);
                 g_StdinWriteFailed = TRUE;
             }
@@ -2544,6 +2561,9 @@ DWORD EventLoop(
                 // shape killed in CreatePipedProcessAsCurrentUser on 2026-10-16.
                 if (g_exitReason == EXIT_REASON_DRAIN_EXPIRED)
                     LogDebug("sending exit code failed - the truncated-transfer line above owns this");
+                else if (g_StdinWriteFailed)
+                    // One failed stdin write is one ERROR line, QioWriteBuffer's (QREXECAUDITOUT).
+                    LogInfo("sending exit code failed - after the failed write to the child's stdin logged above");
                 else
                     LogError("sending exit code failed");
             }
