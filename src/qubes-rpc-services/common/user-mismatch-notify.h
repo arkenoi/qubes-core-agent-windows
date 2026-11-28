@@ -41,14 +41,15 @@
 // wait-for-logon-<date>.log) or L"qrexec-wrapper" (its qrexec-wrapper-<date>-*.log). Every argument but refusedUser
 // is a compile-time constant with no quote or angle bracket.
 // Both callers' processes hold a Global named mutex per id across the route's marker read and write, so two senders
-// never both send; a mutex that cannot be created or opened sends nothing (fail closed). refusedUser: NULL from
-// wait-for-logon (started unless its claim cannot be created or this boot's records already end it: a window shown
-// for its id by either program, or one of its own outcomes that sent nothing; its process waits its turn). From
-// qrexec-wrapper, the name it refused: the route is then not started when dom0 was already told this boot, while a
-// notice process for the id AND this name is running, or after this boot's records end it (a window shown for the
-// id, or one of the wrapper's own outcomes that sent nothing, for the id or for this exact name when it was not
-// default_user), and the detached process sends the notice only when that name is this qube's qubesdb
-// /default-user. An absent /default-user sends nothing; an unreadable one is a qubesdb failure and sends nothing.
+// never both send, and a process that waited for it reads this boot's records again once it holds it and sends nothing
+// when they now end its notice; a mutex that cannot be created or opened sends nothing (fail closed). refusedUser:
+// NULL from wait-for-logon (started unless its claim cannot be created or this boot's records already end it:
+// a window shown for its id by either program, or one of its own outcomes that sent nothing; its process waits its
+// turn). From qrexec-wrapper, the name it refused: the route is then not started when dom0 was already told this boot,
+// while a notice process for the id AND this name is running, or after this boot's records end it (a window shown for
+// the id, or one of the wrapper's own outcomes that sent nothing, for the id or for this exact name when it was not
+// default_user), and the detached process sends the notice only when that name is this qube's qubesdb /default-user. An
+// absent /default-user sends nothing; an unreadable one is a qubesdb failure and sends nothing.
 // The name reaches that process only through its environment, never its command line.
 void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const WCHAR *id, const WCHAR *code,
                         const WCHAR *header, const WCHAR *next, const WCHAR *cause);
