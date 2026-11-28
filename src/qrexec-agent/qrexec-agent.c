@@ -27,6 +27,7 @@
 #include <crtdbg.h>
 #include <PathCch.h>
 #include <strsafe.h>
+#include <sddl.h>
 
 #include "qrexec-agent.h"
 
@@ -1454,6 +1455,135 @@ static DWORD HandleDaemonMessage(void)
 static DWORD WINAPI ServiceCleanup(void);
 DWORD ProcessAutostarts(void);
 
+// THE TRIGGER PIPE SERVER'S HARD FAILURE (ADR-qrexec §2 and §3 point 5; owner 2026-11-28: «fail loudly, send error
+// once dom0 connection is available», «shutting down the qube recording this reason», «this deserves a hard failure,
+// given the error is not going to happen during regular resource exhaustion»). Called when the server cannot be
+// created at start, when its resume fails at the hello, or when its accept loop ends before the pipe's first
+// instance exists. Without that pipe no call made inside the qube reaches dom0 for the rest of the boot. This early
+// the server's creation fails only on an allocation. The accept loop's first CreateNamedPipe can also fail when a
+// process inside the qube already holds the pipe's name with settings that refuse a second instance.
+// 1. The reason, at ERROR.
+// 2. One notice in the notification store: the toast bridge's deferred queue. Its writer, NotifyDeferWrite, is a
+//    static function of notifhost.exe, so its file contract is followed here, not called: a deferred-*.txt in
+//    %ProgramData%\qubes-toast-bridge, UTF-16LE with a BOM, the summary on line 1 and the body after it (as
+//    ReadNotifyFile parses it), SYSTEM and Administrators full, INTERACTIVE read and delete (as
+//    WriteSmallForSession creates it, so the user's one-shot can delete it once read), "-error" at the end of the
+//    name (DeferredKind: an error stays until dismissed). It cannot be sent now - notifhost's one-shot rides
+//    qrexec-client-vm, which needs this very pipe - so the session bridge sends it at its next start
+//    (NotifyDeferDrain), when dom0 can be reached. Written through, because the power-off follows at once.
+//    ONE NAME, NOT A TICK: a refused power-off ends the service, the SCM's recovery restarts it
+//    (docs/ADR-supervision.md §4, measured for QrexecAgent), and a qube that is broken fails here again; a qube
+//    that powers off before any logon fails here at every start. A rename onto one name, which refuses an existing
+//    target, keeps that to one notice until the bridge has taken it. The name is trusted, not the content:
+//    ProgramData's defaults let any process in the qube create a file there, so one holding this name suppresses
+//    the notice (logged as already queued).
+//    The store is on the system volume: an AppVM's is discarded at its power-off, and a template's is every
+//    AppVM's next root (the commit message declares both).
+// 3. A power-off at once, with the reason as its comment, which Windows records as event 1074 ("Application:
+//    Unstable", unplanned).
+// Returns `error`, which the caller returns, so the service ends with it.
+static DWORD PipeServerHardFailure(const WCHAR* step, DWORD error)
+{
+    WCHAR reason[384];
+    WCHAR dir[MAX_PATH];
+    WCHAR file[MAX_PATH];
+    WCHAR part[MAX_PATH];
+    WCHAR text[640];
+    PSECURITY_DESCRIPTOR fileSd = NULL;
+    SECURITY_ATTRIBUTES fileSa = { sizeof(fileSa), NULL, FALSE };
+    DWORD n, written, status;
+    BOOL wrote;
+    HANDLE h;
+
+    // An exit code of 0 would make the service's end look like a clean one, and the SCM's recovery never fires.
+    if (error == ERROR_SUCCESS)
+        error = ERROR_INVALID_FUNCTION;
+
+    StringCchPrintfW(reason, RTL_NUMBER_OF(reason),
+        L"The qrexec agent could not open the pipe that carries calls made inside the qube to dom0 (%s, error 0x%lx). "
+        L"The qube is not fully functional without it, so the agent powers it off.", step, error);
+    LogError("HARD FAILURE (ADR-qrexec 3.5): %s", reason);
+
+    n = ExpandEnvironmentStringsW(L"%ProgramData%\\qubes-toast-bridge", dir, RTL_NUMBER_OF(dir));
+    if (n == 0 || n > RTL_NUMBER_OF(dir))
+    {
+        LogError("HARD FAILURE: the notice for dom0 is not queued - %%ProgramData%% could not be expanded (error 0x%lx)",
+            GetLastError());
+    }
+    else
+    {
+        CreateDirectoryW(dir, NULL);   // as notifhost's StateDir(): the installer normally made it already
+        StringCchPrintfW(file, RTL_NUMBER_OF(file), L"%s\\deferred-qrexec-agent-pipe-error.txt", dir);
+        // Written under a name the drain does not read (it reads deferred-*.txt), then renamed into place, so the
+        // queue's name never holds a short or empty file, whatever ends this process in between; the rename refuses
+        // an existing target, which is the one-notice rule.
+        StringCchPrintfW(part, RTL_NUMBER_OF(part), L"%s\\qrexec-agent-pipe-error.part", dir);
+        // The notice is read at a later start, when the pipe works: it says what happened, not what is happening.
+        StringCchPrintfW(text, RTL_NUMBER_OF(text), L"%cQubes Tools: calls inside this qube could not reach dom0\n"
+            L"The qrexec agent could not open the pipe that carries calls made inside the qube to dom0 (%s, error 0x%lx), "
+            L"and asked Windows to power the qube off. The qrexec-agent log names the step. If this happens again, the "
+            L"qube is broken.", (WCHAR)0xFEFF, step, error);
+        if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRSD;;;IU)",
+            SDDL_REVISION_1, &fileSd, NULL))
+        {
+            LogError("HARD FAILURE: the notice for dom0 is not queued - its descriptor could not be built (error 0x%lx)",
+                GetLastError());
+        }
+        else
+        {
+            fileSa.lpSecurityDescriptor = fileSd;
+            DeleteFileW(part);   // one an interrupted attempt left
+            h = CreateFileW(part, GENERIC_WRITE, 0, &fileSa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
+                NULL);
+            if (h == INVALID_HANDLE_VALUE)
+            {
+                LogError("HARD FAILURE: the notice for dom0 is not queued - %s could not be created (error 0x%lx)",
+                    part, GetLastError());
+            }
+            else
+            {
+                n = (DWORD)(wcslen(text) * sizeof(WCHAR));
+                written = 0;
+                wrote = WriteFile(h, text, n, &written, NULL);
+                status = !wrote ? GetLastError() : (written != n ? ERROR_WRITE_FAULT : ERROR_SUCCESS);
+                CloseHandle(h);
+                if (status == ERROR_SUCCESS && !MoveFileExW(part, file, MOVEFILE_WRITE_THROUGH))
+                    status = GetLastError();
+                if (status == ERROR_SUCCESS)
+                    LogInfo("HARD FAILURE: the notice for dom0 is queued as %s; the toast bridge sends it at its next start",
+                        file);
+                else if (status == ERROR_ALREADY_EXISTS || status == ERROR_FILE_EXISTS)
+                    LogInfo("HARD FAILURE: the notice for dom0 is already queued as %s and not sent yet - not queued again",
+                        file);
+                else
+                    LogError("HARD FAILURE: the notice for dom0 is not queued - writing %s (%lu of %lu bytes) or renaming "
+                        "it onto %s failed (error 0x%lx)", part, written, n, file, status);
+                if (status != ERROR_SUCCESS)
+                    DeleteFileW(part);
+            }
+            LocalFree(fileSd);
+        }
+    }
+
+    status = EnablePrivilege(SE_SHUTDOWN_NAME);
+    if (status != ERROR_SUCCESS)
+        LogError("HARD FAILURE: %s could not be enabled (error 0x%lx)", SE_SHUTDOWN_NAME, status);
+    // SHUTDOWN_GRACE_OVERRIDE: «at once» also when a shutdown with a grace period is already scheduled, which
+    // InitiateShutdownW otherwise refuses (ERROR_SHUTDOWN_IS_SCHEDULED).
+    status = InitiateShutdownW(NULL, reason, 0,
+        SHUTDOWN_POWEROFF | SHUTDOWN_FORCE_OTHERS | SHUTDOWN_FORCE_SELF | SHUTDOWN_GRACE_OVERRIDE,
+        SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_UNSTABLE);
+    if (status == ERROR_SUCCESS)
+        LogInfo("HARD FAILURE: Windows accepted the power-off; it records the reason as event 1074");
+    else if (status == ERROR_SHUTDOWN_IN_PROGRESS)
+        LogInfo("HARD FAILURE: a shutdown or restart is already in progress (error 0x%lx); the qube goes down with it",
+            status);
+    else
+        LogError("HARD FAILURE: the power-off was refused (error 0x%lx); the service ends with error 0x%lx, and the "
+            "SCM's recovery restarts it unless a stop was asked for", status, error);
+    return error;
+}
+
 /**
  * @brief Vchan event loop.
  * @param stopEvent When this event is signaled, the function should exit.
@@ -1663,25 +1793,35 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
                 // The trigger pipe opens here and not earlier (AUDIT-qrexec #16, #6): the control channel
                 // is connected and the hello is in its ring, so a request made inside the qube can neither
                 // precede the hello nor find no channel to be forwarded on. Until this point the pipe does
-                // not exist and a caller's connect fails with ERROR_FILE_NOT_FOUND. A resume that fails
-                // leaves it that way: callers keep failing visibly and calls from dom0 are still served.
+                // not exist and a caller's connect fails with ERROR_FILE_NOT_FOUND. A resume that fails, or an
+                // accept loop that ends before the pipe's first instance exists, is a hard failure (ADR-qrexec §2
+                // and §3 point 5): the loop ends with its error and advertise-tools is not started.
                 // daemonConnected is never cleared, so this runs once.
                 if (ResumeThread(pipeServerThread) == (DWORD)-1)
                 {
-                    LogError("trigger pipe not opened: ResumeThread failed (error 0x%lx); calls made inside the qube keep failing",
-                        GetLastError());
+                    status = PipeServerHardFailure(L"resume the pipe's accept thread", GetLastError());
+                    run = FALSE;
+                    continue;
                 }
                 else
                 {
                     // advertise-tools, started below, opens this pipe through qrexec-client-vm. It is
-                    // started only once the pipe exists, the accept loop has ended or a stop is asked
-                    // for. No time limit: the loop creates the pipe as its first step.
+                    // started only once the pipe exists, the wait for it fails or a stop is asked for.
+                    // No time limit: the loop creates the pipe as its first step.
                     HANDLE pipeWait[3] = { g_TriggerPipeListening, pipeServerThread, stopEvent };
                     DWORD pipeWaited = WaitForMultipleObjects(stopEvent ? 3 : 2, pipeWait, FALSE, INFINITE);
                     if (pipeWaited == WAIT_OBJECT_0)
                         LogInfo("hello sent to the daemon: the trigger pipe is open for calls made inside the qube");
                     else if (pipeWaited == WAIT_OBJECT_0 + 1)
-                        LogError("trigger pipe not opened: its accept loop ended (its error is logged above); calls made inside the qube keep failing");
+                    {
+                        // The thread's exit code is the accept loop's own error (PipeServerThread returns it).
+                        DWORD loopError = ERROR_INVALID_FUNCTION;
+                        if (!GetExitCodeThread(pipeServerThread, &loopError))
+                            loopError = GetLastError();
+                        status = PipeServerHardFailure(L"the pipe's accept loop ended before the pipe existed", loopError);
+                        run = FALSE;
+                        continue;
+                    }
                     else if (pipeWaited == WAIT_OBJECT_0 + 2)
                         LogInfo("stop requested before the trigger pipe opened");
                     else
@@ -2169,9 +2309,15 @@ DWORD WINAPI ServiceExecutionThread(void* param)
 
     // ProcessAutostarts() is called from WatchForEvents after qubesdb is reachable, not here.
 
+    // Each failure below is the trigger pipe server not created at start, a hard failure (ADR-qrexec §3 point 5): every
+    // one is an allocation (the Everyone SID, the ACL, the descriptor, the server's own block, the event, the thread).
+    // winutils' CreatePublicPipeSecurityDescriptor returns ERROR_SUCCESS with no descriptor when the descriptor's own
+    // LocalAlloc fails (exec.c), and the pipe would then be created with the default DACL, so that is caught here.
     status = CreatePublicPipeSecurityDescriptor(&sd, &acl);
+    if (status == ERROR_SUCCESS && !sd)
+        status = ERROR_OUTOFMEMORY;
     if (status != ERROR_SUCCESS)
-        return win_perror("create pipe security descriptor");
+        return PipeServerHardFailure(L"create pipe security descriptor", status);
 
     sa.nLength = sizeof(sa);
     sa.bInheritHandle = FALSE;
@@ -2190,8 +2336,9 @@ DWORD WINAPI ServiceExecutionThread(void* param)
         &sa,
         &pipeServer);
 
+    // This used to be logged and passed by: the accept thread then ran on a NULL server.
     if (ERROR_SUCCESS != status)
-        win_perror2(status, "create pipe server");
+        return PipeServerHardFailure(L"create pipe server", status);
 
     LogVerbose("pipe server: %p", pipeServer);
 
@@ -2205,13 +2352,13 @@ DWORD WINAPI ServiceExecutionThread(void* param)
     if (!g_TriggerPipeListening)
     {
         status = GetLastError();
-        return win_perror2(status, "create trigger pipe event");
+        return PipeServerHardFailure(L"create trigger pipe event", status);
     }
     pipeServerThread = CreateThread(NULL, 0, PipeServerThread, pipeServer, CREATE_SUSPENDED, NULL);
     if (!pipeServerThread)
     {
         status = GetLastError();
-        return win_perror2(status, "create pipe server thread");
+        return PipeServerHardFailure(L"create pipe server thread", status);
     }
 
     LogVerbose("pipe thread: %p, entering loop", pipeServerThread);
