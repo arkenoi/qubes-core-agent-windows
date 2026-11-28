@@ -93,27 +93,43 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
 
 // The default_user comparison, run in the detached process (never in the caller: qdb_open is unbounded by reading -
 // the one timing on record is a deliberate daemon suspend, findings/issues.md QDBWAITBOUNDISINERT..., and natural
-// blocks in the census are 0 in 3674 agent starts - and the refused call must get its answer now). It reads /default-user with the route's own reader
-// (Get-QwtNotifyQubesDbValue, qdb P/Invoke) and re-decodes its ANSI string as the UTF-8 qubesdb holds, then trims the
-// trailing CR/LF/space as wait-for-logon does. The refused name comes from the environment variable, never from this
-// text. Equal: the notice. Different: no notice, an INFO outcome. NO VALUE: the reader returns $null alike for a failed
-// open, an absent key and a failed read, so the gate re-reads /name - present in every guest qubesdb - as gui-agent's
-// ReadServiceGate does (main.c, the /name probe after a NULL qdb_read). /name READS: qubesdb answers, so /default-user
-// is ABSENT (or empty) - an answer, not a failure: there is no default_user the refused name could be, so no notice,
-// the INFO outcome not-sent:no-default-user, kept as this id's terminal outcome for the boot like the other no-record
-// ones. /name FAILS TOO: a qubesdb FAILURE, FATAL, as every qubesdb failure is in this product (owner, 2026-11-28:
-// «qubesdb failures are, again, fatal, we do not expect a qube to operate normally when it happens and do not want
-// any graceful fallbacks. stop building fallbacks that degrade the state.»). Handled as the agents handle one - an E
-// line and the process fails (gui-agent Init's "qdb_open (Init)", qrexec-agent's WaitForQdb returning an error that
-// ends the service) - so no notice is decided from it, nothing is recorded, and the process exits 1. The reader opens
-// its own connection per call, so the probe is a second connection, not the same handle as gui-agent's.
-// NOT QUBESDB (a0a2fc2 audit): the reader's catch also turns its own Add-Type compile failure and a
-// qubesdb-client.dll that cannot be loaded into $null. After both reads come back empty the gate asks the helper
-// itself - is the QwtQdbNotify type there, and does Marshal.PrelinkAll bind its three imports (no call, no
-// connection) - and either failure is the outcome failed:helper <what>: an E line, not terminal, never failed:qubesdb.
-// QUBESDB-FATAL: the gate's one site where a qubesdb failure is decided is the branch that sets $q. The owner's action
-// for it («a then b», 2026-11-28: the error to dom0 past the notify-errors gate, then the qube powered off) is one
-// shared place, designed elsewhere; this site calls it once it exists. Until then: failed:qubesdb, exit 1.
+// blocks in the census are 0 in 3674 agent starts - and the refused call must get its answer now). It reads
+// /default-user on one qubesdb connection of its own, through the route's QwtQdbNotify type (qdb P/Invoke), decodes it
+// as the route's reader does (PtrToStringAnsi) and re-decodes that ANSI string as the UTF-8 qubesdb holds, then trims
+// the trailing CR/LF/space as wait-for-logon does. The refused name comes from the environment variable, never from
+// this text. Equal: the notice. Different: no notice, an INFO outcome.
+// ONE CONNECTION DECIDES (fix A audit F1; the coordinator's call, 2026-11-28). The route's reader returns $null alike
+// for a failed open, an absent key, a failed read and a DLL that will not bind, and opens a connection per call, so no
+// answer of it tells a failure from an absence, and a decision split between it and a second connection could not
+// either: a first open that failed and a second that worked read as absent (F1), and a failed first read on a qube
+// with no /default-user still did. So the gate decides on ONE connection it opens itself, a tri-state as gui-agent's
+// ReadServiceGate decides on its one handle (main.c, the /name probe after a NULL qdb_read): qdb_open FAILS - a
+// failure, as a failed open is fatal on its own in gui-agent's Init; /default-user READS - the value; it does not read
+// and /name - present in every guest qubesdb - DOES, on the same handle - ABSENT; NEITHER reads - a failure. A value
+// empty after the trim is absent. THE TYPE: the route compiles QwtQdbNotify only inside its reader, on a call
+// (qwt-notify-error.ps1 Get-QwtNotifyQubesDbValue), and dot-sourcing the route compiles nothing, so the gate calls the
+// reader once ONLY for that compile, on /name, and discards its answer, a failure on that connection included: the
+// call decides nothing, and where it failed and the gate's own connection works, the gate's own decides. Two
+// connections on every path; no copy of the type is compiled here.
+// ABSENT is an answer, not a failure: there is no default_user the refused name could be, so no notice, the INFO
+// outcome not-sent:no-default-user, kept as this id's terminal outcome for the boot like the other no-record ones.
+// A FAILURE is FATAL, as every qubesdb failure is in this product (owner, 2026-11-28: «qubesdb failures are, again,
+// fatal, we do not expect a qube to operate normally when it happens and do not want any graceful fallbacks. stop
+// building fallbacks that degrade the state.»). Handled as the agents handle one - an E line and the process fails
+// (gui-agent Init's "qdb_open (Init)", qrexec-agent's WaitForQdb returning an error that ends the service) - so no
+// notice is decided from it, nothing is recorded, and the process exits 1; the E line says which failure it was.
+// NOT CLOSED (audit F1b, P3): qdb-client reconnects inside a call on ERROR_BROKEN_PIPE, so one handle is not strictly
+// one connection - a /default-user read that dies mid-response and a /name probe that reconnects still read as
+// absent.
+// NOT QUBESDB: the gate's own calls into qubesdb-client.dll throw when the DLL or one of its imports cannot be bound
+// (the reader's catch turns that, and its own Add-Type compile failure, into $null). The throw is the outcome
+// failed:helper '<exception type>' - the INNER exception's type, because PowerShell wraps a .NET method's exception in
+// a MethodInvocationException (audit F7) - and a QwtQdbNotify type that did not compile is failed:helper too: an E
+// line, not terminal, never failed:qubesdb. The calls themselves show it, so Marshal.PrelinkAll is no longer asked.
+// QUBESDB-FATAL: the gate's one site where a qubesdb failure is decided is the branch that sets $q, marked QUBESDB-FATAL
+// where it stands in QWT_DEFAULT_USER_GATE. The owner's action for it («a then b», 2026-11-28: the error to dom0 past
+// the notify-errors gate, then the qube powered off) is one shared place, designed elsewhere; that site calls it once it
+// exists. Until then: failed:qubesdb, exit 1.
 // A read that BLOCKS has no emitter at all: the process waits, and nothing reports it.
 #define QWT_REFUSED_USER_ENV L"QWT_REFUSED_USER"
 
@@ -158,12 +174,20 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
     L"if ($s -eq 'not-sent:unequal') { $hx = -join ([char[]]$r | ForEach-Object { ([int]$_).ToString('x4') }); $uk = $vk.CreateSubKey('Unequal', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); $uk.SetValue($hx, $bt, [Microsoft.Win32.RegistryValueKind]::QWord); $uk.Close() } " \
     L"else { $vk.SetValue('%s', $bt, [Microsoft.Win32.RegistryValueKind]::QWord) }; $vk.Close() }; $hk.Close() } catch { } }; "
 #define QWT_DEFAULT_USER_GATE                                                                                        \
-    L"$r = [string]$env:QWT_REFUSED_USER; $du = Get-QwtNotifyQubesDbValue '/default-user'; "                          \
+    L"$r = [string]$env:QWT_REFUSED_USER; $null = Get-QwtNotifyQubesDbValue '/name'; "                              \
+    L"$st = 'failed'; $fw = 'could not be opened'; $du = $null; $h = [IntPtr]::Zero; "                                 \
+    L"if (-not ('QwtQdbNotify' -as [type])) { $hf = 'the qubesdb reader type QwtQdbNotify did not compile' } "         \
+    L"else { try { $h = [QwtQdbNotify]::qdb_open([IntPtr]::Zero); if ($h -ne [IntPtr]::Zero) { "                      \
+    L"$fw = '/default-user and /name could not be read'; $n = [uint32]0; $p = [QwtQdbNotify]::qdb_read($h, '/default-user', [ref]$n); " \
+    L"if ($p -ne [IntPtr]::Zero) { $du = [Runtime.InteropServices.Marshal]::PtrToStringAnsi($p, [int]$n); $st = 'value' } " \
+    L"elseif ([QwtQdbNotify]::qdb_read($h, '/name', [ref]$n) -ne [IntPtr]::Zero) { $st = 'absent' } } } "            \
+    L"catch { $e = $_.Exception; if ($e.InnerException) { $e = $e.InnerException }; $hf = 'qubesdb-client.dll could not be called: ' + $e.GetType().Name } " \
+    L"finally { if ($h -ne [IntPtr]::Zero) { try { [QwtQdbNotify]::qdb_close($h) } catch { } } } }; "               \
     L"if ($du) { $du = [Text.Encoding]::UTF8.GetString([Text.Encoding]::Default.GetBytes($du)).TrimEnd([char[]]@(13,10,32)) }; " \
-    L"if (-not $du) { $go = $false; if (Get-QwtNotifyQubesDbValue '/name') { $a = $true; $g = ' (qubesdb answers and holds no /default-user value: this qube has no default_user to compare with, no notice)' } " \
-    L"elseif (-not ('QwtQdbNotify' -as [type])) { $hf = 'the qubesdb reader type QwtQdbNotify did not compile' } " \
-    L"else { try { [Runtime.InteropServices.Marshal]::PrelinkAll([QwtQdbNotify]) } catch { $hf = 'qubesdb-client.dll could not be bound: ' + $_.Exception.GetType().Name }; " \
-    L"if (-not $hf) { $q = $true; $g = ' (qubesdb /default-user and /name could not be read: a qubesdb failure is fatal, and no notice is decided from it)' } } } " \
+    L"if ($st -eq 'value' -and -not $du) { $st = 'absent' }; "                                                         \
+    L"if ($hf) { $go = $false } "                                                                                      \
+    L"elseif ($st -eq 'failed') { $go = $false; $q = $true; $g = ' (qubesdb ' + $fw + ': a qubesdb failure is fatal, and no notice is decided from it)' } " /* QUBESDB-FATAL */ \
+    L"elseif ($st -eq 'absent') { $go = $false; $a = $true; $g = ' (qubesdb answers and holds no /default-user value: this qube has no default_user to compare with, no notice)' } " \
     L"elseif ($du -ceq $r) { $g = ' (the refused name is this qube default_user)' } "                                 \
     L"else { $go = $false; $g = ' (the refused name is not this qube default_user: the caller named it, no notice)' }; "
 
@@ -172,7 +196,7 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
 {
     WCHAR binDir[MAX_PATH] = { 0 };
     WCHAR powershell[MAX_PATH] = { 0 };
-    WCHAR commandLine[8192];   // the composed -Command is about 4600 characters with the claim and the gate (2026-11-28)
+    WCHAR commandLine[8192];   // the composed line: 5092 characters with the claim and the gate (2026-11-28)
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = { 0 };
     // wait-for-logon writes one log a day; qrexec-wrapper writes one per process (qrexec-wrapper-<date>-<time>-<pid>.log).
