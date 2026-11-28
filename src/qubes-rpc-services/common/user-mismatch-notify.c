@@ -179,15 +179,20 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
 // WHOSE RECORD (rule R, the coordinator's call, 2026-11-28). BOTH PROGRAMS READ THE RECORDS, and wait-for-logon's
 // CheckSession notice shares the wrapper's id, so a record one program writes can end the other's notice. The SHARED
 // record - the value named by the id, read by both - holds only an outcome that SHOWED the user something: gated and
-// failed:transport, the route's two window statuses (Test-QwtNotifyWindowWanted), but not a failed:transport whose
-// window text the notice's redactor refused ($nw), because nothing was shown then. So a window comes at most once per
-// boot for an id, from whichever program shows it first, within the limit at the end of this block. Every other kept
-// outcome (rejected:*, suppressed:cap, not-sent:no-default-user, not-sent:unequal and that unshown failed:transport)
-// sent and showed nothing, and the other program's call can end otherwise: wait-for-logon has no gate, so it never
-// ends not-sent:*, and the wrapper's text is 2 bytes longer (its log path ends -*.log), so with a log directory of
-// 96 or 97 characters (measured offline) only its text is over the route's 600 bytes. Those go under the WRITER'S
-// OWN subkey, named by the reporting program, and only that program reads them. The route's "could NOT be shown"
-// (the shower failed) is in its log, not its return value, so it counts as shown here.
+// failed:transport, the route's two window statuses (Test-QwtNotifyWindowWanted), and only when the route's shower
+// said the window was shown (THE SHOWN WINDOW, in the -Command below). A window the shower could not show (no console
+// session, a shower that failed or threw), or one never shown (a text the notice's redactor refused), showed nothing,
+// so its record is the writer's own, as below: shared, it would end the other program's notice, and neither program
+// would show it. So a window comes at most once per boot for an id, from whichever program shows it first, within the
+// limit at the end of this block. Every other kept outcome (rejected:*, suppressed:cap, not-sent:no-default-user,
+// not-sent:unequal) sent and showed nothing, and the other program's call can end otherwise: wait-for-logon has no
+// gate, so it never ends not-sent:*, and the wrapper's text is 2 bytes longer (its log path ends -*.log), so with a log
+// directory of 96 or 97 characters (measured offline) only its text is over the route's 600 bytes. Those go under the
+// WRITER'S OWN subkey, named by the reporting program, and only that program reads them. THE ROUTE'S OWN MARKER is not
+// one of these records, and no record here can undo it: where the route returned after writing it (gated, the notify
+// file, a missing or failing notifhost), a later call of either program ends in the route as suppressed:duplicate,
+// or in the wrapper at its "dom0 was already told" check, so a window not shown there still ends the other program's
+// notice for the boot.
 // Each is a REG_DWORD 1 under a VOLATILE key, and the key IS this boot: the kernel drops it at shutdown - the property
 // the route's own per-boot token rests on, NotifyErrBoot being volatile too - and only this child creates it, always
 // volatile. So NO TOKEN: the record is written whether or not anything has minted one yet, and nothing here mints
@@ -208,7 +213,7 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
     L"if ($s -like 'rejected:*' -or $s -eq 'suppressed:cap' -or $s -eq 'gated' -or $s -eq 'failed:transport' -or $s -eq 'not-sent:unequal' -or $s -eq 'not-sent:no-default-user') { try { " \
     L"$hk = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64); " \
     L"$vk = $hk.CreateSubKey('" QWT_TERMINAL_KEY L"', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); " \
-    L"if (($s -eq 'gated' -or $s -eq 'failed:transport') -and -not $nw) { $vk.SetValue('%s', 1, [Microsoft.Win32.RegistryValueKind]::DWord) } " \
+    L"if (($s -eq 'gated' -or $s -eq 'failed:transport') -and $bxw.shown) { $vk.SetValue('%s', 1, [Microsoft.Win32.RegistryValueKind]::DWord) } " \
     L"else { $wk = $vk.CreateSubKey('%s', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); " \
     L"if ($s -eq 'not-sent:unequal') { $hx = -join ([char[]]$r | ForEach-Object { ([int]$_).ToString('x4') }); $uk = $wk.CreateSubKey('Unequal', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); $uk.SetValue($hx, 1, [Microsoft.Win32.RegistryValueKind]::DWord); $uk.Close() } " \
     L"else { $wk.SetValue('%s', 1, [Microsoft.Win32.RegistryValueKind]::DWord) }; $wk.Close() }; $vk.Close(); $hk.Close() } catch { } }; "
@@ -235,8 +240,8 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
 {
     WCHAR binDir[MAX_PATH] = { 0 };
     WCHAR powershell[MAX_PATH] = { 0 };
-    WCHAR commandLine[8192];   // the composed line: 6562 characters with the claim, the gate, the re-read, the window
-                               // and the records
+    WCHAR commandLine[8192];   // the composed line: 6703 characters with the claim, the gate, the re-read, the
+                               // shown-window wrapper, the window and the records
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = { 0 };
     // wait-for-logon writes one log a day; qrexec-wrapper writes one per process (qrexec-wrapper-<date>-<time>-<pid>.log).
@@ -331,7 +336,7 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
     hr = StringCchPrintfW(commandLine, RTL_NUMBER_OF(commandLine),
         L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
         L"try { . .\\log.ps1; $QwtNotifyLog = { param($m) $null = Write-QwtLogLine I $m -Module 'wait-for-logon-notify' } } catch { }; "
-        L"$s = 'unavailable:helper-absent'; $g = ''; $m = $null; $held = $false; $q = $false; $a = $false; $hf = ''; $nw = $false; "
+        L"$s = 'unavailable:helper-absent'; $g = ''; $m = $null; $held = $false; $q = $false; $a = $false; $hf = ''; $bxw = @{ shown = $false }; "
         // THE CLAIM: one sender at a time per id, around Send-QwtError, so the route's marker read (:423) and write
         // (:437) are never interleaved by a second sender. No timeout: a waiter waits for the holder. The C side made
         // the object and handed this process a handle to it, so it is OPENED, never created here; one that cannot be
@@ -339,6 +344,13 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
         L"try { $m = [Threading.Mutex]::OpenExisting('" QWT_NOTIFY_MUTEX_PREFIX L"%s', [Security.AccessControl.MutexRights]'Synchronize, Modify') } catch { $m = $null }; "
         L"try { "
         L"if (Test-Path -LiteralPath .\\qwt-notify-error.ps1) { try { . .\\qwt-notify-error.ps1; "
+        // THE SHOWN WINDOW (the coordinator's call, 2026-11-28, under rule R: the shared record holds only an outcome
+        // the user was shown). The route says whether its window was shown only in its log ("could NOT be shown"), so
+        // the notice wraps the route's own shower hook, which the route lets a caller override after dot-sourcing it:
+        // the route's shower still shows the window, its answer goes back to the route unchanged, and a true answer is
+        // noted in $bxw. A window the shower could not show (no console session, a shower that failed or threw), or
+        // one never shown (a text the redactor refused), leaves it unset, and the record is then this program's own.
+        L"$bxs = $QwtNotifyBoxShower; $QwtNotifyBoxShower = { param($hh, $tt) $bv = [bool](& $bxs $hh $tt); if ($bv) { $bxw.shown = $true }; $bv }; "
         L"$ev = 'the %s log'; try { $ev = Join-Path (Get-QwtLogDir) ('%s-' + (Get-Date -Format yyyyMMdd) + '%s') } catch { }; "
         L"$go = $true; %s"
         L"if ($go -and -not $m) { $s = 'failed:claim (the notice mutex could not be opened)' } "
@@ -361,9 +373,9 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
         L"$s = Send-QwtError -Component 'wait-for-logon' -Id '%s' -Severity ACTION -Header $hd -Next $nx -Cause $cs -Tech $tc; "
         // THE ROUTE'S INTERNAL CATCH shows no window (QWT_TERMINAL_MARKER above): its once-log record for it, set only
         // there, says it ran, and the notice then shows the route's window itself, with the route's own calls. A text
-        // the redactor refuses shows nothing: $nw, and the record is then this program's own, not the shared one.
+        // the redactor refuses shows nothing, and the record is then this program's own (THE SHOWN WINDOW above).
         L"if ($s -eq 'failed:transport' -and $QwtNotifyLogged['internal']) { $tx = Format-QwtNotifyText -Header $hd -Next $nx -Cause $cs -Tech $tc; "
-        L"$rr = Get-QwtNotifyRedactReason $tx; if ($rr) { $nw = $true; $g += ' (the route failed internally, and its text is refused for the window: ' + $rr + ')' } "
+        L"$rr = Get-QwtNotifyRedactReason $tx; if ($rr) { $g += ' (the route failed internally, and its text is refused for the window: ' + $rr + ')' } "
         L"else { Show-QwtErrorWindowOnce -Component 'wait-for-logon' -Id '%s' -Header $hd -Text $tx -Why 'the route failed internally' } } } "
         L"} elseif ($hf) { $s = 'failed:helper ' + $hf } elseif ($q) { $s = 'failed:qubesdb' } elseif ($a) { $s = 'not-sent:no-default-user' } else { $s = 'not-sent:unequal' } "
         L"} catch { $s = 'failed: ' + $_.Exception.Message } }; "
