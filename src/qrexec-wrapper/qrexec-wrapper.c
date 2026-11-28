@@ -379,11 +379,70 @@ static CHAR g_FailureText[512] = { 0 };
 // vmupdate/qube_connection.py:278-284), and the agent turns it into the definition's text with %1
 // replaced by the argument (qrexec-agent.c InterceptRPCRequest; the definition is this tree's
 // src/qubes-rpc-services/qubes.VMExec, which make-setup.ps1 ships to tools\qubes-rpc). So the
-// command line is this prefix, the rest of the encoded argument, and one closing quote. Built from
-// the source, not from a logged call: a definition that changes stops matching and fails closed.
+// command line is that handler, the encoded command, and one closing quote. The handler up to the
+// argument's opening quote is, byte for byte, what this wrapper logged starting replayed update passes
+// (2026-10-20, win11de-tup); the encoded command is built from the source - vmupdate's run_entrypoint
+// (qube_connection.py:197-202): PYTHON_PATH /usr/bin/python3, then agent/entrypoint.py under WORKDIR
+// /run/qubes-update/, encoded with '/' as -2F and '-' as --. A definition that changes stops matching
+// and fails closed.
 #define QWT_VMEXEC_DOWNLOAD_PREFIX                                                                     \
     L"c:\\windows\\system32\\cmd.exe /c powershell.exe -executionpolicy bypass -noninteractive -file " \
-    L"\"%QUBES_TOOLS%\\qubes-rpc-services\\VMExec.ps1\" \"fakeroot+"
+    L"\"%QUBES_TOOLS%\\qubes-rpc-services\\VMExec.ps1\" \""                                            \
+    L"fakeroot+-2Fusr-2Fbin-2Fpython3+-2Frun-2Fqubes--update-2Fagent-2Fentrypoint.py"
+
+// TRUE only for the CLOSED shape of that pass (owner E1 «(b)»; fix A audit F8): the prefix above, then
+// only what AgentArgs.to_cli_args can emit (vmupdate/agent/source/args.py, the same option set in
+// v4.4.0, v4.4.1 and main) - --log with exactly one level word directly after it (DEBUG, INFO, WARNING,
+// ERROR or CRITICAL, the values args.py names) and its store_true options, each at most once,
+// --download-only among them - and nothing else; then the closing quote, ending the line. The only
+// escapes such a line holds are -2F ('/') in the prefix and -- ('-') in the options, so none decodes to
+// a cmd metacharacter (-26 &, -7C |, -3C <, -3E >, -5E ^, -25 %, -28 (, -29 )): VMExec.ps1 hands any
+// command that is not the updater's to `cmd.exe /c`, and `fakeroot+-26+<cmd>` - `fakeroot & <cmd>` -
+// matched the old "fakeroot+" prefix. Option order is not checked: any order of these runs the same.
+static BOOL QwIsDownloadPass(_In_ PCWSTR commandLine)
+{
+    static const PCWSTR levels[] = { L"DEBUG", L"INFO", L"WARNING", L"ERROR", L"CRITICAL" };
+    static const PCWSTR options[] = { L"----no--refresh", L"----force--upgrade", L"----no--cleanup",
+                                      L"----leave--obsolete", L"----download--only", L"----show--output",
+                                      L"----quiet", L"----no--progress", L"----just--print--progress" };
+    const size_t downloadOnly = 4;   // options[4]: the pass's own flag, required
+    size_t cchPrefix = wcslen(QWT_VMEXEC_DOWNLOAD_PREFIX);
+    UINT seen = 0;
+    BOOL logLevel = FALSE;
+    PCWSTR p;
+
+    if (wcsncmp(commandLine, QWT_VMEXEC_DOWNLOAD_PREFIX, cchPrefix) != 0)
+        return FALSE;
+    p = commandLine + cchPrefix;
+    while (*p == L'+')
+    {
+        size_t cch;
+        size_t i;
+
+        p++;
+        cch = wcscspn(p, L"+\"");
+        if (!logLevel && cch == 7 && wcsncmp(p, L"----log", 7) == 0 && p[7] == L'+')
+        {
+            p += 8;
+            cch = wcscspn(p, L"+\"");
+            for (i = 0; i < RTL_NUMBER_OF(levels) && (wcslen(levels[i]) != cch || wcsncmp(p, levels[i], cch) != 0); i++)
+                ;
+            if (i == RTL_NUMBER_OF(levels))
+                return FALSE;
+            logLevel = TRUE;
+        }
+        else
+        {
+            for (i = 0; i < RTL_NUMBER_OF(options) && (wcslen(options[i]) != cch || wcsncmp(p, options[i], cch) != 0); i++)
+                ;
+            if (i == RTL_NUMBER_OF(options) || (seen & (1u << i)))
+                return FALSE;
+            seen |= 1u << i;
+        }
+        p += cch;
+    }
+    return logLevel && (seen & (1u << downloadOnly)) && p[0] == L'"' && p[1] == L'\0';
+}
 
 // LAUNCH ON THE CONSOLE SESSION'S OWN TOKEN. No password, no name matching, no LogonUser.
 //
@@ -816,20 +875,12 @@ DWORD StartChild(
             }
         }
         // THE SECOND EXCEPTION'S REACH (owner, 2026-11-28, E1: «(b)»): ONLY dom0 vmupdate's download-only pass - a
-        // request from outside the qube naming exactly "user" whose WHOLE command line is the installed qubes.VMExec
-        // handler with an argument that starts "fakeroot+" (QWT_VMEXEC_DOWNLOAD_PREFIX) and is one encoded token:
-        // no quote, space or tab before the closing quote (encode_for_vmexec escapes them all). Not the menu wait,
-        // not StartApp, not any other service: a literal "user" there is refused like any other name.
-        BOOL downloadPass = FALSE;
-        if (wcscmp(sessionUser, userName) != 0 && !child->IsVchanServer && wcscmp(userName, L"user") == 0)
-        {
-            size_t cchPrefix = wcslen(QWT_VMEXEC_DOWNLOAD_PREFIX);
-            size_t cch = wcslen(commandLine);
-
-            downloadPass = (cch > cchPrefix + 1 && wcsncmp(commandLine, QWT_VMEXEC_DOWNLOAD_PREFIX, cchPrefix) == 0 &&
-                            commandLine[cch - 1] == L'"' &&
-                            wcscspn(commandLine + cchPrefix, L"\" \t") == cch - 1 - cchPrefix);
-        }
+        // request from outside the qube naming exactly "user" whose WHOLE command line is that pass's closed shape
+        // (QwIsDownloadPass: the installed qubes.VMExec handler, fakeroot and the update agent's entrypoint, then only
+        // the agent options vmupdate can send, --download-only among them). Not the menu wait, not StartApp, not any
+        // other service or command: a literal "user" there is refused like any other name.
+        BOOL downloadPass = (wcscmp(sessionUser, userName) != 0 && !child->IsVchanServer &&
+                             wcscmp(userName, L"user") == 0 && QwIsDownloadPass(commandLine));
         if (waitForSession)
         {
             LogInfo("requested user '%s' is not the account signed in to this qube ('%s'): qubes.WaitForSession's "
