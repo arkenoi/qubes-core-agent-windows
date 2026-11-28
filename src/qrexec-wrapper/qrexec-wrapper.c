@@ -243,6 +243,9 @@ static ULONGLONG g_ChildStartedAt = 0;
 // Set when the closed-vchan path has already reported a real loss, WITH the byte count, so
 // the exit path does not report the same teardown a second time. See VchanSendMessage.
 static BOOL g_LossReported = FALSE;
+// Set when VchanSendMessage's own VchanSendBuffer arm has logged its ERROR for a failed send, so a caller whose send
+// then fails does not add a second one for the same failure (audit of 0dad0d0, C1).
+static BOOL g_SendFailureReported = FALSE;
 // WHAT THE DATA ERROR ACTUALLY WAS. EXIT_REASON_DATA_ERROR's name is the literal string "a data
 // error", and the caller below DISCARDED the Win32 status HandleDataMessage had just returned, so
 // the only thing reaching the log was a label. Measured on acceptance run 39476792836, 2026-10-20:
@@ -1250,6 +1253,7 @@ BOOL VchanSendMessage(
     if (!VchanSendBuffer(vchan, &header, sizeof(header), L"header"))
     {
         LogError("VchanSendBuffer(header for %s) failed", what);
+        g_SendFailureReported = TRUE;
         goto cleanup;
     }
     // Counted for NotePeerTook. A write that fails part-way is not counted: the sum then reads
@@ -1264,6 +1268,7 @@ BOOL VchanSendMessage(
     if (!VchanSendBuffer(vchan, data, cbData, what))
     {
         LogError("VchanSendBuffer(%s) failed", what);
+        g_SendFailureReported = TRUE;
         goto cleanup;
     }
     g_RingBytesSent += cbData;
@@ -1350,6 +1355,9 @@ BOOL VchanSendExitCode(
     // don't send anything if we're the vchan server.
     if (child->IsVchanServer)
         return TRUE;
+
+    // Only this send's own failures count for its callers (C1): an earlier output send that failed has its ERROR.
+    g_SendFailureReported = FALSE;
 
     // EOF should be sent before exit code because peer closes vchan after receiving exit code
     LogDebug("sending stderr EOF");
@@ -2580,9 +2588,10 @@ DWORD EventLoop(
                     // One failed stdin write is one ERROR line, QioWriteBuffer's (QREXECAUDITOUT). After a
                     // failed wait for ring room (a WARNING at most) this stays the ERROR below.
                     LogInfo("sending exit code failed - after the failed write to the child's stdin logged above");
-                else if (g_LossReported)
-                    // VchanSendMessage's "vchan already closed ... still to send" ERROR is this loss's one line.
-                    LogDebug("sending exit code failed - the lost-output line above owns this");
+                else if (g_LossReported || g_SendFailureReported)
+                    // VchanSendMessage's "vchan already closed ... still to send" or "VchanSendBuffer(...) failed"
+                    // ERROR is this failure's one line.
+                    LogDebug("sending exit code failed - the send-failure line above owns this");
                 else
                     LogError("sending exit code failed");
             }
@@ -2892,10 +2901,10 @@ cleanup:
                         VchanSendData(child, (const BYTE *)g_FailureText,
                                       (DWORD)strlen(g_FailureText), PTYPE_STDERR);
                     // Its result was discarded. The callee logs a WARNING at most when the peer closed while it
-                    // waited for room, and the ERROR "vchan already closed ... still to send" (g_LossReported)
-                    // when the vchan was closed already; this is the ERROR for the first.
-                    if (!VchanSendExitCode(child, status) && !g_LossReported)
-                        LogError("sending exit code (creation status %lu) failed", status);
+                    // waited for room, and an ERROR of its own when the vchan was closed already (g_LossReported)
+                    // or a VchanSendBuffer failed (g_SendFailureReported); this is the ERROR for the first.
+                    if (!VchanSendExitCode(child, status) && !g_LossReported && !g_SendFailureReported)
+                        LogError("sending exit code (status %lu) failed", status);
                 }
             }
             // ALWAYS tear the data vchan down ourselves, open or not. On the ordinary path the peer has
