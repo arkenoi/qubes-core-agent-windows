@@ -243,8 +243,10 @@ static ULONGLONG g_ChildStartedAt = 0;
 // Set when the closed-vchan path has already reported a real loss, WITH the byte count, so
 // the exit path does not report the same teardown a second time. See VchanSendMessage.
 static BOOL g_LossReported = FALSE;
-// Set when VchanSendMessage's own VchanSendBuffer arm has logged its ERROR for a failed send, so a caller whose send
-// then fails does not add a second one for the same failure (audit of 0dad0d0, C1).
+// Set when VchanSendMessage's own VchanSendBuffer arm has logged its ERROR for a failed EXIT-CODE send
+// (MSG_DATA_EXIT_CODE only), so the caller of that send does not add another (audit of 0dad0d0, C1). Keyed to the
+// exit code (audit of 42c16de, F3): set by any message type, a failed EOF or output send just before the exit code
+// demoted an exit code then lost after a failed wait for ring room - which d53e7c9 keeps an ERROR.
 static BOOL g_SendFailureReported = FALSE;
 // WHAT THE DATA ERROR ACTUALLY WAS. EXIT_REASON_DATA_ERROR's name is the literal string "a data
 // error", and the caller below DISCARDED the Win32 status HandleDataMessage had just returned, so
@@ -1253,7 +1255,8 @@ BOOL VchanSendMessage(
     if (!VchanSendBuffer(vchan, &header, sizeof(header), L"header"))
     {
         LogError("VchanSendBuffer(header for %s) failed", what);
-        g_SendFailureReported = TRUE;
+        if (messageType == MSG_DATA_EXIT_CODE)
+            g_SendFailureReported = TRUE;
         goto cleanup;
     }
     // Counted for NotePeerTook. A write that fails part-way is not counted: the sum then reads
@@ -1268,7 +1271,8 @@ BOOL VchanSendMessage(
     if (!VchanSendBuffer(vchan, data, cbData, what))
     {
         LogError("VchanSendBuffer(%s) failed", what);
-        g_SendFailureReported = TRUE;
+        if (messageType == MSG_DATA_EXIT_CODE)
+            g_SendFailureReported = TRUE;
         goto cleanup;
     }
     g_RingBytesSent += cbData;
