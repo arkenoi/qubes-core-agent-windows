@@ -45,6 +45,11 @@
 #include <exec.h>
 #include <qubes-io.h>
 
+#include <config.h>
+#include <utf8-conv.h>
+
+#include "../qubes-rpc-services/common/user-mismatch-notify.h"
+
 // How long the DRAIN after the child exits waits with no output moving before the exit code goes
 // out and the peer closes the vchan. It runs from the later of the drain's start and the last time the
 // peer was seen to take output out of the ring (g_LastPeerTookTick, AUDIT-qrexec #4). So it is an idle
@@ -382,6 +387,76 @@ static CHAR g_FailureText[512] = { 0 };
 // measured case, so this is sized to cover a slow boot and still return while a person is plausibly
 // still looking at the screen.
 #define QW_LOGON_WAIT_MS (90u * 1000u)
+
+// dom0 vmupdate's download-only pass, as this wrapper receives it. vmupdate sends
+// qubes.VMExec+<encode_for_vmexec(["fakeroot"] + command)> with user="user" (qubes-core-admin-linux
+// vmupdate/qube_connection.py:278-284), and the agent turns it into the definition's text with %1
+// replaced by the argument (qrexec-agent.c InterceptRPCRequest; the definition is this tree's
+// src/qubes-rpc-services/qubes.VMExec, which make-setup.ps1 ships to tools\qubes-rpc). So the
+// command line is that handler, the encoded command, and one closing quote. The handler up to the
+// argument's opening quote is, byte for byte, what this wrapper logged starting replayed update passes
+// (2026-10-20, win11de-tup); the encoded command is built from the source - vmupdate's run_entrypoint
+// (qube_connection.py:197-202): PYTHON_PATH /usr/bin/python3, then agent/entrypoint.py under WORKDIR
+// /run/qubes-update/, encoded with '/' as -2F and '-' as --. A definition that changes stops matching
+// and fails closed.
+#define QWT_VMEXEC_DOWNLOAD_PREFIX                                                                     \
+    L"c:\\windows\\system32\\cmd.exe /c powershell.exe -executionpolicy bypass -noninteractive -file " \
+    L"\"%QUBES_TOOLS%\\qubes-rpc-services\\VMExec.ps1\" \""                                            \
+    L"fakeroot+-2Fusr-2Fbin-2Fpython3+-2Frun-2Fqubes--update-2Fagent-2Fentrypoint.py"
+
+// TRUE only for the CLOSED shape of that pass (owner E1 «(b)»; fix A audit F8): the prefix above, then
+// only what AgentArgs.to_cli_args can emit (vmupdate/agent/source/args.py, the same option set in
+// v4.4.0, v4.4.1 and main) - --log with exactly one level word directly after it (DEBUG, INFO, WARNING,
+// ERROR or CRITICAL, the values args.py names) and its store_true options, each at most once,
+// --download-only among them - and nothing else; then the closing quote, ending the line. The only
+// escapes such a line holds are -2F ('/') in the prefix and -- ('-') in the options, so none decodes to
+// a cmd metacharacter (-26 &, -7C |, -3C <, -3E >, -5E ^, -25 %, -28 (, -29 )): VMExec.ps1 hands any
+// command that is not the updater's to `cmd.exe /c`, and `fakeroot+-26+<cmd>` - `fakeroot & <cmd>` -
+// matched the old "fakeroot+" prefix. Option order is not checked: any order of these runs the same.
+static BOOL QwIsDownloadPass(_In_ PCWSTR commandLine)
+{
+    static const PCWSTR levels[] = { L"DEBUG", L"INFO", L"WARNING", L"ERROR", L"CRITICAL" };
+    static const PCWSTR options[] = { L"----no--refresh", L"----force--upgrade", L"----no--cleanup",
+                                      L"----leave--obsolete", L"----download--only", L"----show--output",
+                                      L"----quiet", L"----no--progress", L"----just--print--progress" };
+    const size_t downloadOnly = 4;   // options[4]: the pass's own flag, required
+    size_t cchPrefix = wcslen(QWT_VMEXEC_DOWNLOAD_PREFIX);
+    UINT seen = 0;
+    BOOL logLevel = FALSE;
+    PCWSTR p;
+
+    if (wcsncmp(commandLine, QWT_VMEXEC_DOWNLOAD_PREFIX, cchPrefix) != 0)
+        return FALSE;
+    p = commandLine + cchPrefix;
+    while (*p == L'+')
+    {
+        size_t cch;
+        size_t i;
+
+        p++;
+        cch = wcscspn(p, L"+\"");
+        if (!logLevel && cch == 7 && wcsncmp(p, L"----log", 7) == 0 && p[7] == L'+')
+        {
+            p += 8;
+            cch = wcscspn(p, L"+\"");
+            for (i = 0; i < RTL_NUMBER_OF(levels) && (wcslen(levels[i]) != cch || wcsncmp(p, levels[i], cch) != 0); i++)
+                ;
+            if (i == RTL_NUMBER_OF(levels))
+                return FALSE;
+            logLevel = TRUE;
+        }
+        else
+        {
+            for (i = 0; i < RTL_NUMBER_OF(options) && (wcslen(options[i]) != cch || wcsncmp(p, options[i], cch) != 0); i++)
+                ;
+            if (i == RTL_NUMBER_OF(options) || (seen & (1u << i)))
+                return FALSE;
+            seen |= 1u << i;
+        }
+        p += cch;
+    }
+    return logLevel && (seen & (1u << downloadOnly)) && p[0] == L'"' && p[1] == L'\0';
+}
 
 // LAUNCH ON THE CONSOLE SESSION'S OWN TOKEN. No password, no name matching, no LogonUser.
 //
@@ -788,16 +863,106 @@ DWORD StartChild(
             LogError("the interactive session has no readable user name; service '%s' is not started", commandLine);
             return ERROR_LOGON_FAILURE;
         }
-        if (wcscmp(sessionUser, userName) != 0)
+        // ONE EXCEPTION: qubes.WaitForSession. dom0's menu sends it with no user, so qrexec-daemon fills in
+        // default_user, and refusing it would stop wait-for-logon from ever running on a mismatched qube - the program
+        // that decision 0 measured deciding, waiting and telling dom0 (audit F1, 2026-11-28). It runs on THIS
+        // SERVICE'S OWN SYSTEM TOKEN, as a SYSTEM/root request does, never on the signed-in account's: wait-for-logon
+        // only enumerates sessions and reads qubesdb (WTSQuerySessionInformation, WTSRegisterSessionNotification
+        // NOTIFY_FOR_ALL_SESSIONS, qdb_read), and it runs nothing for anyone. The coordinator's choice of exception,
+        // put to the owner. The wrapper never sees the service name: it gets the handler command the agent resolved
+        // (qrexec-agent.c InterceptRPCRequest). So the WHOLE command line must equal the installed handler, built the
+        // agent's way - the tools directory's qubes-rpc-services (QREXEC_RPC_HANDLER_DIR, qrexec-agent.h:47)
+        // \wait-for-logon.exe, PathQuoteSpaces, no argument. A Q:\qubes-rpc-services override (the private volume,
+        // which GetRpcFile tries first), a redefined service, an argument, or a call made inside the qube does not
+        // match, and is refused like any other. A path that the two builds spell differently fails closed: refused.
+        BOOL waitForSession = FALSE;
+        if (wcscmp(sessionUser, userName) != 0 && !child->IsVchanServer)
         {
+            WCHAR handler[MAX_PATH] = { 0 };
+            const WCHAR *toolsDir = CfgGetToolsDir();
+
+            if (toolsDir && SUCCEEDED(StringCchCopyW(handler, RTL_NUMBER_OF(handler), toolsDir)) &&
+                PathAppendW(handler, L"qubes-rpc-services") && PathAppendW(handler, L"wait-for-logon.exe"))
+            {
+                PathQuoteSpacesW(handler);
+                waitForSession = (wcscmp(commandLine, handler) == 0);
+            }
+        }
+        // THE SECOND EXCEPTION'S REACH (owner, 2026-11-28, E1: «(b)»): ONLY dom0 vmupdate's download-only pass - a
+        // request from outside the qube naming exactly "user" whose WHOLE command line is that pass's closed shape
+        // (QwIsDownloadPass: the installed qubes.VMExec handler, fakeroot and the update agent's entrypoint, then only
+        // the agent options vmupdate can send, --download-only among them). Not the menu wait, not StartApp, not any
+        // other service or command: a literal "user" there is refused like any other name.
+        BOOL downloadPass = (wcscmp(sessionUser, userName) != 0 && !child->IsVchanServer &&
+                             wcscmp(userName, L"user") == 0 && QwIsDownloadPass(commandLine));
+        if (waitForSession)
+        {
+            LogInfo("requested user '%s' is not the account signed in to this qube ('%s'): qubes.WaitForSession's "
+                    "wait-for-logon runs on this service's own SYSTEM token, and it decides, waits and tells dom0",
+                    userName, sessionUser);
+            launchUser = NULL;
+        }
+        // THE SECOND EXCEPTION: the literal name "user" (owner, 2026-11-28: «ha! so essentially linux templates with
+        // non-standard user are broken? ok, make exception and map "user" as current user. the rest, accepted.»).
+        // dom0 sends that literal on its own (vmupdate --download-only, qube_connection.py:278-284, audit F2), so
+        // that pass runs as the account signed in to this qube, as the old fallback did - for that one name, exact and
+        // case-sensitive (wcscmp), and only for that pass (downloadPass above, owner E1 «(b)»). Decided behaviour, so
+        // INFO and no dom0 notice. An account literally named "user" matched above and never gets here; with no one
+        // signed in, the logon wait above has already failed the call ("no user is logged on in this qube after
+        // ..."), as for any name.
+        else if (downloadPass)
+        {
+            LogInfo("requested user 'user' is not the account signed in to this qube ('%s'): dom0's update download "
+                    "pass '%s' runs as '%s' (the literal name 'user' maps to the signed-in account for that pass "
+                    "only, owner 2026-11-28)", sessionUser, commandLine, sessionUser);
+            launchUser = sessionUser;
+        }
+        else if (wcscmp(sessionUser, userName) != 0)
+        {
+            // THE CALLER'S TEXT: the remedy BEFORE the command line, so a long command line is what the 512-byte buffer
+            // cuts, never the remedy (audit F6). Names and command are converted to UTF-8 explicitly
+            // (ConvertUTF16ToUTF8Static: WideCharToMultiByte CP_UTF8) - %S would convert through the C runtime's
+            // locale - and bounded first: 24 characters of a name (at most 72 bytes), 80 of the command. The fixed
+            // text is 271 bytes, so three 72-byte names end at 487 and the remedy is whole. A name that does not convert
+            // reads '?'. The converter's buffer is one static per process; each result is copied out at once.
+            WCHAR part[81];
+            char user8[73] = "?", session8[73] = "?", command8[241] = "?";
+            char *converted = NULL;
+
+            StringCchCopyNW(part, RTL_NUMBER_OF(part), userName, 24);
+            if (ERROR_SUCCESS == ConvertUTF16ToUTF8Static(part, &converted, NULL))
+                StringCchCopyA(user8, RTL_NUMBER_OF(user8), converted);
+            StringCchCopyNW(part, RTL_NUMBER_OF(part), sessionUser, 24);
+            if (ERROR_SUCCESS == ConvertUTF16ToUTF8Static(part, &converted, NULL))
+                StringCchCopyA(session8, RTL_NUMBER_OF(session8), converted);
+            StringCchCopyNW(part, RTL_NUMBER_OF(part), commandLine, 80);
+            if (ERROR_SUCCESS == ConvertUTF16ToUTF8Static(part, &converted, NULL))
+                StringCchCopyA(command8, RTL_NUMBER_OF(command8), converted);
             StringCchPrintfA(g_FailureText, RTL_NUMBER_OF(g_FailureText),
-                             "qrexec-wrapper: '%S' was not started: it was asked for as '%S', and the account "
-                             "signed in to this qube is '%S'. It is not run as another account. Set the qube's "
-                             "default_user in dom0 to the Windows account: qvm-prefs <qube> default_user %S\r\n",
-                             commandLine, userName, sessionUser, sessionUser);
+                             "qrexec-wrapper: not started: asked for as '%s', and the account signed in to this qube "
+                             "is '%s'. It is not run as another account. If dom0 named it as this qube's default_user, "
+                             "set that to the Windows account (qvm-prefs <qube> default_user %s) and restart the "
+                             "qube.\r\nservice: %s\r\n",
+                             user8, session8, session8, command8);
             LogError("requested user '%s' is not the account signed in to this qube ('%s'): service '%s' is not "
                      "started. Set the qube's default_user in dom0 to the Windows account "
-                     "(qvm-prefs <qube> default_user %s)", userName, sessionUser, commandLine, sessionUser);
+                     "(qvm-prefs <qube> default_user %s); a default_user changed while this qube runs takes effect "
+                     "only after the qube restarts", userName, sessionUser, commandLine, sessionUser);
+            // LOUD includes dom0 (ADR-windows decision 0; owner 2026-11-28, N1: «recommendations accepted»): the
+            // EXISTING default-user-mismatch notice, through the same route as wait-for-logon's. The route keeps one
+            // per boot for that id, so a boot that already gave it answers suppressed:duplicate. Not waited for.
+            // ONLY FOR A CALL FROM OUTSIDE THE QUBE: dom0 or another qube named the user, and that name is dom0's
+            // default_user, which is what the notice says to fix. A call made inside the qube (qrexec-client-vm,
+            // where this wrapper is the vchan server) named the account itself; its cause is that caller, not
+            // default_user, so it gets the E line and the failure text and no notice.
+            // And only when the refused name IS this qube's default_user: dom0's vmupdate sends a literal 'user' and
+            // an explicit -u can name anything, and for those the notice's "set default_user" would be false. A
+            // /default-user that is absent sends nothing; one that cannot be read is a qubesdb failure, and sends
+            // nothing either. That comparison reads qubesdb, which has no bound, so it is made in the notice's
+            // detached process, never here (NotifyUserMismatch, refusedUser).
+            if (!child->IsVchanServer)
+                NotifyUserMismatch(L"qrexec-wrapper", userName, QWT_USER_MISMATCH_ID, QWT_USER_MISMATCH_CODE,
+                                   QWT_USER_MISMATCH_HEADER, QWT_USER_MISMATCH_NEXT, QWT_USER_MISMATCH_CAUSE);
             return ERROR_NO_SUCH_LOGON_SESSION;
         }
     }

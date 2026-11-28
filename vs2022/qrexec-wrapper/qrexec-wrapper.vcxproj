@@ -12,9 +12,11 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\src\qrexec-wrapper\qrexec-wrapper.c" />
+    <ClCompile Include="..\..\src\qubes-rpc-services\common\user-mismatch-notify.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\src\qrexec-wrapper\qrexec-wrapper.h" />
+    <ClInclude Include="..\..\src\qubes-rpc-services\common\user-mismatch-notify.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="..\..\src\qrexec-wrapper\version.rc" />
