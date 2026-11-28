@@ -105,12 +105,17 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id)
 // refused call must get its answer now). It reads /default-user with the route's own reader
 // (Get-QwtNotifyQubesDbValue, qdb P/Invoke) and re-decodes its ANSI string as the UTF-8 qubesdb holds, then trims the
 // trailing CR/LF/space as wait-for-logon does. The refused name comes from the environment variable, never from this
-// text. Equal: the notice. Different: no notice, an INFO outcome. NOT READ (open failed, key absent or empty, read
-// failed - the reader returns $null for each): FATAL, as every qubesdb failure is in this product (owner,
-// 2026-11-28: «qubesdb failures are, again, fatal, we do not expect a qube to operate normally when it happens and do
-// not want any graceful fallbacks. stop building fallbacks that degrade the state.»). Handled as the agents handle
-// one - an E line and the process fails (gui-agent Init's "qdb_open (Init)", qrexec-agent's WaitForQdb returning an
-// error that ends the service) - so no notice is decided from it, nothing is recorded, and the process exits 1.
+// text. Equal: the notice. Different: no notice, an INFO outcome. NO VALUE: the reader returns $null alike for a failed
+// open, an absent key and a failed read, so the gate re-reads /name - present in every guest qubesdb - as gui-agent's
+// ReadServiceGate does (main.c, the /name probe after a NULL qdb_read). /name READS: qubesdb answers, so /default-user
+// is ABSENT (or empty) - an answer, not a failure: there is no default_user the refused name could be, so no notice,
+// the INFO outcome not-sent:no-default-user, kept as this id's terminal outcome for the boot like the other no-record
+// ones. /name FAILS TOO: a qubesdb FAILURE, FATAL, as every qubesdb failure is in this product (owner, 2026-11-28:
+// «qubesdb failures are, again, fatal, we do not expect a qube to operate normally when it happens and do not want
+// any graceful fallbacks. stop building fallbacks that degrade the state.»). Handled as the agents handle one - an E
+// line and the process fails (gui-agent Init's "qdb_open (Init)", qrexec-agent's WaitForQdb returning an error that
+// ends the service) - so no notice is decided from it, nothing is recorded, and the process exits 1. The reader opens
+// its own connection per call, so the probe is a second connection, not the same handle as gui-agent's.
 // A read that BLOCKS has no emitter at all: the process waits, and nothing reports it.
 #define QWT_REFUSED_USER_ENV L"QWT_REFUSED_USER"
 
@@ -124,7 +129,8 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id)
 #define QWT_NOTIFY_MUTEX_PREFIX L"Global\\QwtNotify.wait-for-logon."
 
 // THE TERMINAL NO-RECORD OUTCOMES, per boot (F2). The route writes its record only on its way to a send, so an
-// outcome that ends without one - not-sent:unequal, suppressed:cap, rejected:*, unavailable:helper-absent, a
+// outcome that ends without one - not-sent:unequal, not-sent:no-default-user, suppressed:cap, rejected:*,
+// unavailable:helper-absent, a
 // failure before the record - would otherwise start one more process on every refused call. They are kept under a
 // VOLATILE key (gone at the next boot, like the route's NotifyErrBoot): the outcome as the value named by the id,
 // and for not-sent:unequal the refused name under Unequal, because a different name may still be default_user.
@@ -139,7 +145,8 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id)
 #define QWT_DEFAULT_USER_GATE                                                                                        \
     L"$r = [string]$env:QWT_REFUSED_USER; $du = Get-QwtNotifyQubesDbValue '/default-user'; "                          \
     L"if ($du) { $du = [Text.Encoding]::UTF8.GetString([Text.Encoding]::Default.GetBytes($du)).TrimEnd([char[]]@(13,10,32)) }; " \
-    L"if (-not $du) { $go = $false; $q = $true; $g = ' (qubesdb /default-user could not be read: a qubesdb failure is fatal, and no notice is decided from it)' } " \
+    L"if (-not $du) { $go = $false; if (Get-QwtNotifyQubesDbValue '/name') { $a = $true; $g = ' (qubesdb answers and holds no /default-user value: this qube has no default_user to compare with, no notice)' } " \
+    L"else { $q = $true; $g = ' (qubesdb /default-user and /name could not be read: a qubesdb failure is fatal, and no notice is decided from it)' } } " \
     L"elseif ($du -ceq $r) { $g = ' (the refused name is this qube default_user)' } "                                 \
     L"else { $go = $false; $g = ' (the refused name is not this qube default_user: the caller named it, no notice)' }; "
 
@@ -195,7 +202,7 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
     hr = StringCchPrintfW(commandLine, RTL_NUMBER_OF(commandLine),
         L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
         L"try { . .\\log.ps1; $QwtNotifyLog = { param($m) $null = Write-QwtLogLine I $m -Module 'wait-for-logon-notify' } } catch { }; "
-        L"$s = 'unavailable:helper-absent'; $g = ''; $m = $null; $held = $false; $q = $false; "
+        L"$s = 'unavailable:helper-absent'; $g = ''; $m = $null; $held = $false; $q = $false; $a = $false; "
         // THE CLAIM: one sender at a time per id, around Send-QwtError, so the route's marker read (:423) and write
         // (:437) are never interleaved by a second sender. No timeout: a waiter waits for the holder. A Mutex that
         // cannot be opened (a non-SYSTEM caller in another session) leaves this process unguarded.
@@ -210,11 +217,11 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
         L"-Next '%s' "
         L"-Cause '%s' "
         L"-Tech (Format-QwtNotifyTechLine -Subject '%s.exe' -Code '%s' -Count 'reported once per boot' -Evidence $ev) "
-        L"} elseif ($q) { $s = 'failed:qubesdb' } else { $s = 'not-sent:unequal' } "
+        L"} elseif ($q) { $s = 'failed:qubesdb' } elseif ($a) { $s = 'not-sent:no-default-user' } else { $s = 'not-sent:unequal' } "
         L"} catch { $s = 'failed: ' + $_.Exception.Message } }; "
         QWT_TERMINAL_MARKER
         L"} finally { if ($held) { try { $m.ReleaseMutex() } catch { } } }; "
-        L"$lv = 'I'; $tail = ''; if ($s -ne 'send' -and $s -ne 'suppressed:duplicate' -and $s -ne 'not-sent:unequal') { $lv = 'E'; $tail = ' - dom0 was NOT notified of the user mismatch; the %s log carries it' }; "
+        L"$lv = 'I'; $tail = ''; if ($s -ne 'send' -and $s -ne 'suppressed:duplicate' -and $s -ne 'not-sent:unequal' -and $s -ne 'not-sent:no-default-user') { $lv = 'E'; $tail = ' - dom0 was NOT notified of the user mismatch; the %s log carries it' }; "
         L"try { $null = Write-QwtLogLine $lv ('dom0 notification wait-for-logon.%s from %s: ' + $s + $g + $tail) -Module 'wait-for-logon-notify' } catch { }; "
         L"if ($q) { exit 1 }\"",
         id, reporter, reporter, logTail, refusedUser ? QWT_DEFAULT_USER_GATE : L"", id, header, next, cause, reporter,
