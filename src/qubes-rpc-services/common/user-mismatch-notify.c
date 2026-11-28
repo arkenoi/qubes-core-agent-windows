@@ -112,7 +112,7 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
 // call decides nothing, and where it failed and the gate's own connection works, the gate's own decides. Two
 // connections on every path; no copy of the type is compiled here.
 // ABSENT is an answer, not a failure: there is no default_user the refused name could be, so no notice, the INFO
-// outcome not-sent:no-default-user, kept as this id's terminal outcome for the boot like the other no-record ones.
+// outcome not-sent:no-default-user, kept for the boot under the wrapper's own record (QWT_TERMINAL_KEY below).
 // A FAILURE is FATAL, as every qubesdb failure is in this product (owner, 2026-11-28: «qubesdb failures are, again,
 // fatal, we do not expect a qube to operate normally when it happens and do not want any graceful fallbacks. stop
 // building fallbacks that degrade the state.»). Handled as the agents handle one - an E line and the process fails
@@ -143,7 +143,8 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
 //   waiters, and nothing else.
 // - THE IN-FLIGHT GUARD, qrexec-wrapper only, one per id AND refused name (<claim name>.n<FNV-1a of the name>): its
 //   EXISTENCE says a notice process for that name is alive, so a burst of one name starts one process, and a call
-//   naming default_user is never dropped behind a process started for another name. wait-for-logon always spawns.
+//   naming default_user is never dropped behind a process started for another name. wait-for-logon has no guard: it
+//   spawns unless this boot's records end its notice (QWT_TERMINAL_KEY below).
 // FAIL CLOSED: a mutex that cannot be created or opened (a DACL that denies this token - the default DACL of the
 // creator's token was the reachable case, a user-token wait-for-logon behind a SYSTEM-made object - or a name squatted
 // with a DACL of its own) is an E line and no spawn in C, and failed:claim and no send in the child. A name squatted
@@ -153,26 +154,62 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
 // signed-in user's service, filtered or not), full access; protected, so nothing is inherited.
 #define QWT_NOTIFY_MUTEX_SDDL L"D:P(A;;GA;;;SY)(A;;GA;;;IU)"
 
-// THE TERMINAL NO-RECORD OUTCOMES, per boot (ae3629a audit F2; a0a2fc2 audit F3, F4, F7). The route writes its
-// record only on its way to a send, so an outcome that ends without one would otherwise start one more process on
-// every refused call. ONLY THE DETERMINISTIC ONES are kept - the same call this boot would end the same way:
-// rejected:*, suppressed:cap, gated, not-sent:unequal and not-sent:no-default-user (qubesdb serves a local client
-// only after the full sync from dom0 and a resync never clears an entry - upstream db-daemon.c:155-180, :476 - and
-// dom0 writes no /default-user while the qube runs, ADR-windows 16 run14). failed:*, failed:helper, failed:claim and
-// unavailable:* are NOT kept: the next refused call tries again. Kept under a VOLATILE key, each as a REG_QWORD whose
-// data is this boot's token (HKLM NotifyErrBoot Token, read here, never minted), compared in C, so a record left
-// from another boot never matches even if the key outlived it: the value named by the id, and for not-sent:unequal
-// one under Unequal named by the refused name in hex (four digits per UTF-16 unit), so the lookup is case-exact as
-// the comparisons are. No token this boot: nothing is written, and the next call tries again. Written by the child
-// before it releases the claim; a child that cannot write it (no HKLM access) writes nothing.
+// THE TERMINAL NO-RECORD OUTCOMES, per boot (ae3629a audit F2; a0a2fc2 audit F3, F4, F7; fix A audit F2, F3). The
+// route writes its record only on its way to a send, so an outcome that ends without one would otherwise start one
+// more process on every refused call. ONLY THE DETERMINISTIC ONES are kept - the same call this boot would end the
+// same way: rejected:*, suppressed:cap, gated, failed:transport, not-sent:unequal and not-sent:no-default-user
+// (qubesdb serves a local client only after the full sync from dom0 and a resync never clears an entry - upstream
+// db-daemon.c:155-180, :476 - and dom0 writes no /default-user while the qube runs, ADR-windows 16 run14).
+// failed:transport is kept for the store that cannot be written (a full disk): the route returns it after its
+// once-per-PROCESS window and writes no marker, so without a record every refused call showed a new window; kept,
+// it is at most one window per boot, within the limits at the end of this block. Where the route's marker was written
+// before its transport failed, the next call ends suppressed:duplicate anyway. Send-QwtError's own catch-all returns
+// failed:transport too, and shows NO window - with no marker when it fires before the record, as a corrupt marker
+// or .count value that will not convert does; kept, that would be nothing at all for the boot. So the notice shows
+// the route's window for it itself (the window block after Send-QwtError below): when the route's once-log record
+// 'internal' ($QwtNotifyLogged, one of its caller hooks; Write-QwtNotifyOnce 'internal' is called only in that catch)
+// says the catch ran, with Show-QwtErrorWindowOnce, the unwritable store's call, on the text Format-QwtNotifyText
+// composes and Get-QwtNotifyRedactReason passes - kept, at most one window per boot, as for the store. Every other
+// window of the route returns straight after Show-QwtErrorWindow, which does not throw, so the catch never follows one;
+// dom0 can have been told only by a throw after notifhost started, which only the log hook could make, and log.ps1's
+// line writer catches a failed write and returns $false. failed:qubesdb, failed:helper, failed:claim, failed: <message>
+// and unavailable:* are NOT kept: the next refused call tries again.
+// WHOSE RECORD (rule R, the coordinator's call, 2026-11-28). BOTH PROGRAMS READ THE RECORDS, and wait-for-logon's
+// CheckSession notice shares the wrapper's id, so a record one program writes can end the other's notice. The SHARED
+// record - the value named by the id, read by both - holds only an outcome that SHOWED the user something: gated and
+// failed:transport, the route's two window statuses (Test-QwtNotifyWindowWanted), but not a failed:transport whose
+// window text the notice's redactor refused ($nw), because nothing was shown then. So a window comes at most once per
+// boot for an id, from whichever program shows it first, within the limits at the end of this block. Every other kept
+// outcome (rejected:*, suppressed:cap, not-sent:no-default-user, not-sent:unequal and that unshown failed:transport)
+// sent and showed nothing, and the other program's call can end otherwise: wait-for-logon has no gate, so it never
+// ends not-sent:*, and the wrapper's text is 2 bytes longer (its log path ends -*.log), so with a log directory of
+// 96 or 97 characters (measured offline) only its text is over the route's 600 bytes. Those go under the WRITER'S
+// OWN subkey, named by the reporting program, and only that program reads them. The route's "could NOT be shown"
+// (the shower failed) is in its log, not its return value, so it counts as shown here.
+// Each is a REG_DWORD 1 under a VOLATILE key, and the key IS this boot: the kernel drops it at shutdown - the property
+// the route's own per-boot token rests on, NotifyErrBoot being volatile too - and only this child creates it, always
+// volatile. So NO TOKEN: the record is written whether or not anything has minted one yet, and nothing here mints
+// one. The minters already race each other (the route's Get-QwtNotifyBootStamp, the death reporter's catch-up, the
+// agent's PlatBootStamp), and one more would widen the double-notice race R1, which has no fix yet. The shared value
+// is named by the id; under the writer's subkey, the value is named by the id, and for not-sent:unequal one under its
+// Unequal subkey is named by the refused name in hex (four digits per UTF-16 unit), so the lookup is case-exact as the
+// comparisons are. Written by the child before it releases the claim. THE LIMITS of one window per boot: a process
+// that cannot write the key leaves no record, so each such process can show its own window - a wait-for-logon that
+// runs on the signed-in account's token (the caller named that account and qubesdb holds another, so the wrapper ran
+// it as that account) starts such a child if that token cannot write HKLM, not measured; and a child started while
+// another for its id is in flight (wait-for-logon has no in-flight guard) waits its turn on the claim, then runs the
+// route without reading the records again, so where the route returned before writing its marker (its no-token return,
+// the unwritable store, its internal failure before the record) it shows its own window too. A value of another type
+// or data is not a record.
 #define QWT_TERMINAL_KEY L"SOFTWARE\\Invisible Things Lab\\Qubes Tools\\UserMismatchNotify"
 #define QWT_TERMINAL_MARKER                                                                                           \
-    L"if ($s -like 'rejected:*' -or $s -eq 'suppressed:cap' -or $s -eq 'gated' -or $s -eq 'not-sent:unequal' -or $s -eq 'not-sent:no-default-user') { try { " \
+    L"if ($s -like 'rejected:*' -or $s -eq 'suppressed:cap' -or $s -eq 'gated' -or $s -eq 'failed:transport' -or $s -eq 'not-sent:unequal' -or $s -eq 'not-sent:no-default-user') { try { " \
     L"$hk = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64); " \
-    L"$bt = [long]0; $bk = $hk.OpenSubKey('SOFTWARE\\Invisible Things Lab\\Qubes Tools\\NotifyErrBoot'); if ($bk) { $bt = [long]$bk.GetValue('Token', 0); $bk.Close() }; " \
-    L"if ($bt -ne 0) { $vk = $hk.CreateSubKey('" QWT_TERMINAL_KEY L"', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); " \
-    L"if ($s -eq 'not-sent:unequal') { $hx = -join ([char[]]$r | ForEach-Object { ([int]$_).ToString('x4') }); $uk = $vk.CreateSubKey('Unequal', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); $uk.SetValue($hx, $bt, [Microsoft.Win32.RegistryValueKind]::QWord); $uk.Close() } " \
-    L"else { $vk.SetValue('%s', $bt, [Microsoft.Win32.RegistryValueKind]::QWord) }; $vk.Close() }; $hk.Close() } catch { } }; "
+    L"$vk = $hk.CreateSubKey('" QWT_TERMINAL_KEY L"', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); " \
+    L"if (($s -eq 'gated' -or $s -eq 'failed:transport') -and -not $nw) { $vk.SetValue('%s', 1, [Microsoft.Win32.RegistryValueKind]::DWord) } " \
+    L"else { $wk = $vk.CreateSubKey('%s', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); " \
+    L"if ($s -eq 'not-sent:unequal') { $hx = -join ([char[]]$r | ForEach-Object { ([int]$_).ToString('x4') }); $uk = $wk.CreateSubKey('Unequal', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); $uk.SetValue($hx, 1, [Microsoft.Win32.RegistryValueKind]::DWord); $uk.Close() } " \
+    L"else { $wk.SetValue('%s', 1, [Microsoft.Win32.RegistryValueKind]::DWord) }; $wk.Close() }; $vk.Close(); $hk.Close() } catch { } }; "
 #define QWT_DEFAULT_USER_GATE                                                                                        \
     L"$r = [string]$env:QWT_REFUSED_USER; $null = Get-QwtNotifyQubesDbValue '/name'; "                              \
     L"$st = 'failed'; $fw = 'could not be opened'; $du = $null; $h = [IntPtr]::Zero; "                                 \
@@ -196,7 +233,7 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
 {
     WCHAR binDir[MAX_PATH] = { 0 };
     WCHAR powershell[MAX_PATH] = { 0 };
-    WCHAR commandLine[8192];   // the composed line: 5092 characters with the claim and the gate (2026-11-28)
+    WCHAR commandLine[8192];   // the composed line: 5765 characters with the claim, the gate, the window and the records
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = { 0 };
     // wait-for-logon writes one log a day; qrexec-wrapper writes one per process (qrexec-wrapper-<date>-<time>-<pid>.log).
@@ -216,8 +253,9 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
     SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
     DWORD createError;
 
-    // THIS BOOT'S TOKEN, read only (the route and the agent mint it: HKLM NotifyErrBoot, REG_QWORD Token). Both
-    // pre-checks below compare against it; with no token neither can match, and the route is started and decides.
+    // THIS BOOT'S TOKEN, read only (the route and the agent mint it: HKLM NotifyErrBoot, REG_QWORD Token). The first
+    // pre-check below compares the route's on-disk record against it; with no token it cannot match, and the route is
+    // started and decides. The terminal records need none: their key is volatile (QWT_TERMINAL_MARKER).
     if (refusedUser && RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Invisible Things Lab\\Qubes Tools\\NotifyErrBoot", 0,
                                      KEY_READ | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS)
     {
@@ -232,43 +270,57 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
 
     // A BURST STARTS ONE ROUTE, NOT ONE PER CALL, once dom0 has been told: a menu or icon sync on a mismatched qube
     // is many refused calls, and each would start a PowerShell that compiles the qubesdb reader. Only for a refused
-    // name (qrexec-wrapper); wait-for-logon starts the route as before and gets the route's own answer.
+    // name (qrexec-wrapper); after a send wait-for-logon starts the route as before and gets the route's own answer.
     if (refusedUser && token != 0 && UserMismatchSentThisBoot(id, token))
     {
         LogInfo("user mismatch: dom0 was already told this boot (the route's record wait-for-logon.%s carries this "
                 "boot's token) - the notification route is not started again", id);
         return;
     }
-    // A terminal outcome this boot: the REG_QWORD named by the id, or under Unequal the one named by this name in hex
-    // (case-exact, as QWT_TERMINAL_MARKER writes it), holding THIS boot's token.
-    if (refusedUser && token != 0 &&
-        RegOpenKeyExW(HKEY_LOCAL_MACHINE, QWT_TERMINAL_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS)
+    // This boot's records (QWT_TERMINAL_MARKER, rule R), under the volatile key - no token needed, the key is the boot:
+    // the SHARED value named by the id (a window was shown for it, by either program), then, under this program's OWN
+    // subkey named by the reporter, the value named by the id and, for a refused name, the one under its Unequal
+    // subkey named by the name in hex (case-exact, as the writer names it): an outcome of this program's that sent
+    // and showed nothing. Another program's own outcomes are never read here.
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, QWT_TERMINAL_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS)
     {
-        LONG64 stored = 0;
+        DWORD stored = 0;
         DWORD type = 0, cb = sizeof(stored);
         BOOL ended = (RegQueryValueExW(key, id, NULL, &type, (LPBYTE)&stored, &cb) == ERROR_SUCCESS &&
-                      type == REG_QWORD && cb == sizeof(stored) && stored == token);
-        HKEY unequal = NULL;
-        WCHAR hexName[4 * 256 + 1] = { 0 };
-        size_t cch = wcslen(refusedUser);
+                      type == REG_DWORD && cb == sizeof(stored) && stored == 1);
+        HKEY own = NULL;
 
-        if (!ended && cch <= 256 && RegOpenKeyExW(key, L"Unequal", 0, KEY_READ | KEY_WOW64_64KEY, &unequal) == ERROR_SUCCESS)
+        if (!ended && RegOpenKeyExW(key, reporter, 0, KEY_READ | KEY_WOW64_64KEY, &own) == ERROR_SUCCESS)
         {
-            for (size_t i = 0; i < cch; i++)
-                StringCchPrintfW(hexName + 4 * i, 5, L"%04x", (unsigned)refusedUser[i]);
+            HKEY unequal = NULL;
+            WCHAR hexName[4 * 256 + 1] = { 0 };
+            size_t cch = refusedUser ? wcslen(refusedUser) : 0;
+
             stored = 0;
             cb = sizeof(stored);
-            ended = (RegQueryValueExW(unequal, hexName, NULL, &type, (LPBYTE)&stored, &cb) == ERROR_SUCCESS &&
-                     type == REG_QWORD && cb == sizeof(stored) && stored == token);
-            RegCloseKey(unequal);
+            ended = (RegQueryValueExW(own, id, NULL, &type, (LPBYTE)&stored, &cb) == ERROR_SUCCESS &&
+                     type == REG_DWORD && cb == sizeof(stored) && stored == 1);
+            if (!ended && refusedUser && cch <= 256 &&
+                RegOpenKeyExW(own, L"Unequal", 0, KEY_READ | KEY_WOW64_64KEY, &unequal) == ERROR_SUCCESS)
+            {
+                for (size_t i = 0; i < cch; i++)
+                    StringCchPrintfW(hexName + 4 * i, 5, L"%04x", (unsigned)refusedUser[i]);
+                stored = 0;
+                cb = sizeof(stored);
+                ended = (RegQueryValueExW(unequal, hexName, NULL, &type, (LPBYTE)&stored, &cb) == ERROR_SUCCESS &&
+                         type == REG_DWORD && cb == sizeof(stored) && stored == 1);
+                RegCloseKey(unequal);
+            }
+            RegCloseKey(own);
         }
         RegCloseKey(key);
         key = NULL;
         if (ended)
         {
-            LogInfo("user mismatch: this boot's notice process for wait-for-logon.%s, or for this name, already ended "
-                    "without a record (HKLM\\SOFTWARE\\Invisible Things Lab\\Qubes Tools\\UserMismatchNotify; its outcome is in wait-for-logon-notify-<date>.log) "
-                    "- the notification route is not started again", id);
+            LogInfo("user mismatch: this boot's records end the notice wait-for-logon.%s - a window was shown for it, or "
+                    "this program's own process for it, or for this name, ended sending nothing "
+                    "(HKLM\\SOFTWARE\\Invisible Things Lab\\Qubes Tools\\UserMismatchNotify; its outcome is in "
+                    "wait-for-logon-notify-<date>.log) - the notification route is not started again", id);
             return;
         }
     }
@@ -276,7 +328,7 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
     hr = StringCchPrintfW(commandLine, RTL_NUMBER_OF(commandLine),
         L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
         L"try { . .\\log.ps1; $QwtNotifyLog = { param($m) $null = Write-QwtLogLine I $m -Module 'wait-for-logon-notify' } } catch { }; "
-        L"$s = 'unavailable:helper-absent'; $g = ''; $m = $null; $held = $false; $q = $false; $a = $false; $hf = ''; "
+        L"$s = 'unavailable:helper-absent'; $g = ''; $m = $null; $held = $false; $q = $false; $a = $false; $hf = ''; $nw = $false; "
         // THE CLAIM: one sender at a time per id, around Send-QwtError, so the route's marker read (:423) and write
         // (:437) are never interleaved by a second sender. No timeout: a waiter waits for the holder. The C side made
         // the object and handed this process a handle to it, so it is OPENED, never created here; one that cannot be
@@ -288,11 +340,15 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
         L"$go = $true; %s"
         L"if ($go -and -not $m) { $s = 'failed:claim (the notice mutex could not be opened)' } "
         L"elseif ($go) { try { $held = $m.WaitOne() } catch [Threading.AbandonedMutexException] { $held = $true }; "
-        L"$s = Send-QwtError -Component 'wait-for-logon' -Id '%s' -Severity ACTION "
-        L"-Header '%s' "
-        L"-Next '%s' "
-        L"-Cause '%s' "
-        L"-Tech (Format-QwtNotifyTechLine -Subject '%s.exe' -Code '%s' -Count 'reported once per boot' -Evidence $ev) "
+        L"$hd = '%s'; $nx = '%s'; $cs = '%s'; "
+        L"$tc = Format-QwtNotifyTechLine -Subject '%s.exe' -Code '%s' -Count 'reported once per boot' -Evidence $ev; "
+        L"$s = Send-QwtError -Component 'wait-for-logon' -Id '%s' -Severity ACTION -Header $hd -Next $nx -Cause $cs -Tech $tc; "
+        // THE ROUTE'S INTERNAL CATCH shows no window (QWT_TERMINAL_MARKER above): its once-log record for it, set only
+        // there, says it ran, and the notice then shows the route's window itself, with the route's own calls. A text
+        // the redactor refuses shows nothing: $nw, and the record is then this program's own, not the shared one.
+        L"if ($s -eq 'failed:transport' -and $QwtNotifyLogged['internal']) { $tx = Format-QwtNotifyText -Header $hd -Next $nx -Cause $cs -Tech $tc; "
+        L"$rr = Get-QwtNotifyRedactReason $tx; if ($rr) { $nw = $true; $g += ' (the route failed internally, and its text is refused for the window: ' + $rr + ')' } "
+        L"else { Show-QwtErrorWindowOnce -Component 'wait-for-logon' -Id '%s' -Header $hd -Text $tx -Why 'the route failed internally' } } "
         L"} elseif ($hf) { $s = 'failed:helper ' + $hf } elseif ($q) { $s = 'failed:qubesdb' } elseif ($a) { $s = 'not-sent:no-default-user' } else { $s = 'not-sent:unequal' } "
         L"} catch { $s = 'failed: ' + $_.Exception.Message } }; "
         QWT_TERMINAL_MARKER
@@ -300,8 +356,8 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
         L"$lv = 'I'; $tail = ''; if ($s -ne 'send' -and $s -ne 'suppressed:duplicate' -and $s -ne 'not-sent:unequal' -and $s -ne 'not-sent:no-default-user') { $lv = 'E'; $tail = ' - dom0 was NOT notified of the user mismatch; the %s log carries it' }; "
         L"try { $null = Write-QwtLogLine $lv ('dom0 notification wait-for-logon.%s from %s: ' + $s + $g + $tail) -Module 'wait-for-logon-notify' } catch { }; "
         L"if ($q) { exit 1 }\"",
-        id, reporter, reporter, logTail, refusedUser ? QWT_DEFAULT_USER_GATE : L"", id, header, next, cause, reporter,
-        code, id, reporter, id, reporter);
+        id, reporter, reporter, logTail, refusedUser ? QWT_DEFAULT_USER_GATE : L"", header, next, cause, reporter, code,
+        id, id, id, reporter, id, reporter, id, reporter);
     if (FAILED(hr))
     {
         LogError("the notification command line for '%s' does not fit its buffer (0x%x) - dom0 is NOT notified "
