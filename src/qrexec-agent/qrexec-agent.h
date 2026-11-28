@@ -55,4 +55,8 @@ typedef struct _SERVICE_REQUEST
     char *ServiceName;               // NUL-terminated UTF-8, variable length (protocol v4)
     PWSTR UserName; // user name for the service handler
     PWSTR CommandLine; // executable that will be the local service endpoint
+    // Who opened the request's pipe (fix A, ADR-qrexec 7.2). A LocalSystem caller keeps UserName's meaning; any other
+    // caller's program runs on CallerToken, a primary token of its own, and its UserName is only logged.
+    BOOL CallerIsLocalSystem;
+    HANDLE CallerToken; // NULL for a LocalSystem caller
 } SERVICE_REQUEST, *PSERVICE_REQUEST;

@@ -103,7 +103,7 @@ int wmain(int argc, WCHAR *argv[])
     if (ERROR_SUCCESS != QpsConnect(pipeName, &readPipe, &writePipe))
         return (int)win_perror("open agent pipe");
 
-    CloseHandle(readPipe);
+    // readPipe stays open until the agent is done with the request (below).
     LogDebug("Sending the parameters to qrexec-agent");
 
     if (!QioWriteBuffer(writePipe, &magic, sizeof(magic)))
@@ -133,7 +133,21 @@ int wmain(int argc, WCHAR *argv[])
     if (!QioWriteBuffer(writePipe, commandLine, (DWORD)size))
         return win_perror("write command to agent");
 
+    // STILL CONNECTED WHILE THE AGENT TAKES WHO WE ARE (fix A, ADR-qrexec 7.2). The agent runs this call's program on
+    // our own token, which its pipe server takes at its first read from writePipe's pipe - and a pipe server gets its
+    // client's security context only from data it has read, while that client is connected. Closing at once, as this
+    // used to, could leave the agent's first read after our exit, and the call refused. So both handles stay open
+    // until the agent has read the whole request and disconnected us: it closes its end of readPipe then (also when
+    // it refuses the request or drops us), and that ends this read. The agent writes nothing on that pipe.
+    {
+        BYTE ignored;
+        DWORD got = 0;
+
+        while (ReadFile(readPipe, &ignored, sizeof(ignored), &got, NULL) && got > 0)
+            ;
+    }
     CloseHandle(writePipe);
+    CloseHandle(readPipe);
 
     LogVerbose("exiting");
 

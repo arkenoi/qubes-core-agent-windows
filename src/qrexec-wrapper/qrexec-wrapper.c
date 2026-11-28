@@ -31,6 +31,7 @@
 #include <wtsapi32.h>
 #include <lmcons.h>
 #include <userenv.h>
+#include <sddl.h>
 #pragma comment(lib, "userenv.lib")
 #pragma comment(lib, "wtsapi32.lib")
 #include <assert.h>
@@ -384,12 +385,19 @@ static CHAR g_FailureText[512] = { 0 };
 // which is not the same as it being gone: a token lookup that fails, or any future divergence in
 // how the two sides spell a user name, drops straight back into it. So take the token directly.
 // The sequence mirrors what the helper does on its WORKING path and omits only the dead one.
+//
+// ON THE CALLER'S OWN TOKEN (callerToken, fix A, ADR-qrexec 7.2): the same launch on a copy of the token of the guest
+// process that asked for the call, in place of the console session's. Its session is NOT changed. The child must be
+// in this process's session for the piped stdio to be inherited ("You cannot inherit handles across sessions",
+// CreateProcessAsUser), and nothing shows that a token from another session - a service account's in session 0 -
+// starts a program once moved here, so a caller in another session is refused, loudly, instead of launched blind.
 static DWORD QwCreateProcessAsSessionUser(
     _Inout_ PWSTR commandLine,          // CreateProcess* may modify it
     _In_ BOOL interactive,
     _In_ HANDLE pipeStdin,
     _In_ HANDLE pipeStdout,
     _In_ HANDLE pipeStderr,
+    _In_opt_ HANDLE callerToken,        // NULL: the console session's token
     _Out_ HANDLE *process
     )
 {
@@ -401,30 +409,56 @@ static DWORD QwCreateProcessAsSessionUser(
     BOOL inheritHandles = FALSE;
 
     *process = NULL;
-    sessionId = WTSGetActiveConsoleSessionId();
-    if (sessionId == 0xFFFFFFFF)
-        return win_perror2(ERROR_NO_SUCH_LOGON_SESSION, "no active console session");
-    if (!WTSQueryUserToken(sessionId, &token))
-        return win_perror("WTSQueryUserToken");
+    if (callerToken)
+    {
+        DWORD mySession = 0, callerSession = 0, size;
 
-    if (!DuplicateTokenEx(token, MAXIMUM_ALLOWED, NULL, SecurityIdentification, TokenPrimary, &primary))
-    {
-        status = win_perror("DuplicateTokenEx");
-        goto cleanup;
+        if (!DuplicateTokenEx(callerToken, MAXIMUM_ALLOWED, NULL, SecurityIdentification, TokenPrimary, &primary))
+            return win_perror("DuplicateTokenEx(caller)");
+        if (!ProcessIdToSessionId(GetCurrentProcessId(), &mySession))
+        {
+            status = win_perror("ProcessIdToSessionId");
+            goto cleanup;
+        }
+        if (!GetTokenInformation(primary, TokenSessionId, &callerSession, sizeof(callerSession), &size))
+        {
+            status = win_perror("GetTokenInformation(caller session)");
+            goto cleanup;
+        }
+        if (callerSession != mySession)
+        {
+            LogError("the caller is in session %lu, this call's session is %lu: not started in another session", callerSession, mySession);
+            status = ERROR_ACCESS_DENIED;
+            goto cleanup;
+        }
     }
-    // A NON-INTERACTIVE service runs in OUR session, not the console one - the helper does
-    // `consoleSessionId = currentSessionId`, and copying that line wrongly would have put every
-    // non-interactive service on the console session instead.
-    if (!interactive)
+    else
     {
-        DWORD mySession = 0;
-        if (ProcessIdToSessionId(GetCurrentProcessId(), &mySession))
-            sessionId = mySession;
-    }
-    if (!SetTokenInformation(primary, TokenSessionId, &sessionId, sizeof(sessionId)))
-    {
-        status = win_perror("SetTokenInformation(session)");
-        goto cleanup;
+        sessionId = WTSGetActiveConsoleSessionId();
+        if (sessionId == 0xFFFFFFFF)
+            return win_perror2(ERROR_NO_SUCH_LOGON_SESSION, "no active console session");
+        if (!WTSQueryUserToken(sessionId, &token))
+            return win_perror("WTSQueryUserToken");
+
+        if (!DuplicateTokenEx(token, MAXIMUM_ALLOWED, NULL, SecurityIdentification, TokenPrimary, &primary))
+        {
+            status = win_perror("DuplicateTokenEx");
+            goto cleanup;
+        }
+        // A NON-INTERACTIVE service runs in OUR session, not the console one - the helper does
+        // `consoleSessionId = currentSessionId`, and copying that line wrongly would have put every
+        // non-interactive service on the console session instead.
+        if (!interactive)
+        {
+            DWORD mySession = 0;
+            if (ProcessIdToSessionId(GetCurrentProcessId(), &mySession))
+                sessionId = mySession;
+        }
+        if (!SetTokenInformation(primary, TokenSessionId, &sessionId, sizeof(sessionId)))
+        {
+            status = win_perror("SetTokenInformation(session)");
+            goto cleanup;
+        }
     }
     if (!CreateEnvironmentBlock(&environment, primary, TRUE))
     {
@@ -474,7 +508,7 @@ static DWORD QwCreateProcessAsSessionUser(
         status = win_perror("CreateProcessAsUser");
         goto cleanup;
     }
-    LogDebug("started on the console session token, pid %lu", pi.dwProcessId);
+    LogDebug("started on the %s token, pid %lu", callerToken ? L"caller's own" : L"console session", pi.dwProcessId);
     *process = pi.hProcess;
     status = ERROR_SUCCESS;
 
@@ -569,6 +603,84 @@ static BOOL QwWaitForInteractiveLogon(_In_ DWORD timeoutMs, _Out_writes_z_(cchUs
     }
 }
 
+// THE CALLER'S TOKEN, OUT OF THE AGENT (flag 0x08, fix A, ADR-qrexec 7.2). The agent names it as
+// "<agent pid>:<handle value, hex>:<user SID>"; inheritance cannot carry it, the agent being in session 0 and this
+// process in the console session. The handle is duplicated out of the agent and used only if it is a PRIMARY token
+// whose user is that SID and is not LocalSystem: a value that came to name some other object or token is refused,
+// never run on. No other token is tried after a refusal.
+static DWORD QwOpenCallerToken(_In_ PCWSTR argument, _Out_ HANDLE *token)
+{
+    DWORD status = ERROR_SUCCESS, agentPid, size;
+    ULONG_PTR value;
+    PWSTR end = NULL;
+    PSID expected = NULL;
+    HANDLE agent = NULL, dup = NULL;
+    TOKEN_TYPE type;
+    union
+    {
+        TOKEN_USER User;
+        BYTE Buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } tokenUser;
+
+    *token = NULL;
+    agentPid = wcstoul(argument, &end, 10);
+    if (end == argument || *end != L':')
+        return ERROR_INVALID_PARAMETER;
+    argument = end + 1;
+    value = (ULONG_PTR)_wcstoui64(argument, &end, 16);
+    if (end == argument || *end != L':')
+        return ERROR_INVALID_PARAMETER;
+    if (!ConvertStringSidToSidW(end + 1, &expected))
+        return win_perror("ConvertStringSidToSid(caller)");
+
+    agent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, agentPid);
+    if (!agent)
+    {
+        status = win_perror("OpenProcess(qrexec agent)");
+        goto cleanup;
+    }
+    if (!DuplicateHandle(agent, (HANDLE)value, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
+    {
+        dup = NULL;
+        status = win_perror("DuplicateHandle(caller token)");
+        goto cleanup;
+    }
+    if (!GetTokenInformation(dup, TokenType, &type, sizeof(type), &size) ||
+        !GetTokenInformation(dup, TokenUser, &tokenUser, sizeof(tokenUser), &size))
+    {
+        status = win_perror("GetTokenInformation(caller token)");
+        goto cleanup;
+    }
+    if (type != TokenPrimary)
+    {
+        LogError("the caller's handle is not a primary token - refused");
+        status = ERROR_BAD_TOKEN_TYPE;
+        goto cleanup;
+    }
+    if (IsWellKnownSid(tokenUser.User.User.Sid, WinLocalSystemSid))
+    {
+        LogError("the caller's token is LocalSystem's - refused");
+        status = ERROR_ACCESS_DENIED;
+        goto cleanup;
+    }
+    if (!EqualSid(tokenUser.User.User.Sid, expected))
+    {
+        LogError("the caller's token is not the account the agent named (%s) - refused", end + 1);
+        status = ERROR_ACCESS_DENIED;
+        goto cleanup;
+    }
+    *token = dup;
+    dup = NULL;
+
+cleanup:
+    if (dup)
+        CloseHandle(dup);
+    if (agent)
+        CloseHandle(agent);
+    LocalFree(expected);
+    return status;
+}
+
 /**
 * @brief Create the child process that's optionally piped with data peer's vchan for i/o exchange.
 * @param child Child state.
@@ -576,6 +688,8 @@ static BOOL QwWaitForInteractiveLogon(_In_ DWORD timeoutMs, _Out_writes_z_(cchUs
 * @param commandLine Command line of the child process.
 * @param interactive Run the child in the interactive session (a user must be logged in).
 * @param piped Connect the child's standard I/O handles to pipes.
+* @param callerToken Flag 0x08's "<agent pid>:<handle>:<SID>": run the child on that caller's own token (fix A); userName
+*                    is then NULL and not used. NULL otherwise.
 * @return Error code.
 */
 DWORD StartChild(
@@ -583,15 +697,34 @@ DWORD StartChild(
     _In_opt_ const PWSTR userName,
     _Inout_ PWSTR commandLine, // CreateProcess* can modify this
     _In_ BOOL interactive,
-    _In_ BOOL piped
+    _In_ BOOL piped,
+    _In_opt_ PCWSTR callerToken
     )
 {
     DWORD status;
+    HANDLE caller = NULL;
 
     assert(child);
     assert(commandLine);
 
     LogDebug("user '%s', cmd '%s', interactive %d, piped %d", userName, commandLine, interactive, piped);
+
+    // A CALL MADE INSIDE THE QUBE BY ANY ACCOUNT BUT LocalSystem RUNS AS THAT ACCOUNT (fix A, ADR-qrexec 7.2). No logon
+    // wait (the caller is logged on: it has a token), no console-session token, no fallback: a token that cannot be
+    // taken fails the call, and it says so to the peer.
+    if (callerToken)
+    {
+        status = QwOpenCallerToken(callerToken, &caller);
+        if (ERROR_SUCCESS != status)
+        {
+            StringCchPrintfA(g_FailureText, RTL_NUMBER_OF(g_FailureText),
+                             "qrexec-wrapper: the caller's own token could not be taken (error 0x%x), so '%S' was not "
+                             "started. A program asked for inside the qube runs only as the account that asked.\r\n",
+                             status, commandLine);
+            return status;
+        }
+        LogDebug("Running '%s' on the caller's own token", commandLine);
+    }
 
     // A USER-CONTEXT SERVICE CANNOT START BEFORE THE USER HAS LOGGED ON, and on a cold qube the
     // request arrives first. MEASURED on win11-app 2026-10-11, the owner starting Calculator from
@@ -655,17 +788,37 @@ DWORD StartChild(
         // PER-CALL MECHANICS ARE DEBUG - see the note on the data-protocol line above. This pair
         // fired 127 times in one brief cell of run 39476792836.
         LogDebug("Running '%s' as user '%s'", commandLine, launchUser);
-    else
+    else if (!caller)
         LogDebug("Running '%s' as SYSTEM", commandLine);
 
     if (piped)
     {
         status = CreateChildPipes(child);
         if (ERROR_SUCCESS != status)
+        {
+            if (caller)
+                CloseHandle(caller);
             return win_perror2(status, "CreateChildPipes");
+        }
     }
 
-    if (launchUser)
+    if (caller)
+    {
+        status = QwCreateProcessAsSessionUser(
+            commandLine,
+            interactive,
+            piped ? child->Stdin.ReadEndpoint : INVALID_HANDLE_VALUE,
+            piped ? child->Stdout.WriteEndpoint : INVALID_HANDLE_VALUE,
+            piped ? child->Stderr.WriteEndpoint : INVALID_HANDLE_VALUE,
+            caller,
+            &child->Process);
+        CloseHandle(caller);
+        if (ERROR_SUCCESS != status)
+            StringCchPrintfA(g_FailureText, RTL_NUMBER_OF(g_FailureText),
+                             "qrexec-wrapper: could not run '%S' as the account that asked for it (error 0x%x). It was "
+                             "NOT run as any other account instead.\r\n", commandLine, status);
+    }
+    else if (launchUser)
     {
         // THE CONSOLE SESSION'S TOKEN, DIRECTLY. Neither call goes through
         // CreatePipedProcessAsUser/CreateNormalProcessAsUser any more: those choose between a
@@ -679,6 +832,7 @@ DWORD StartChild(
                 child->Stdin.ReadEndpoint, // child reads stdin, writes stdout/stderr
                 child->Stdout.WriteEndpoint,
                 child->Stderr.WriteEndpoint,
+                NULL,
                 &child->Process);
         }
         else // piped
@@ -687,6 +841,7 @@ DWORD StartChild(
                 commandLine,
                 interactive,
                 INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE, INVALID_HANDLE_VALUE,
+                NULL,
                 &child->Process);
 
             if (ERROR_SUCCESS != status)
@@ -2462,6 +2617,7 @@ int wmain(int argc, WCHAR *argv[])
     int domain, port, flags;
     BOOL piped = FALSE, interactive;
     PWSTR domainName, portStr, flagsStr, userName, commandLine;
+    PCWSTR callerToken = NULL;
     DWORD status = ERROR_NOT_ENOUGH_MEMORY;
     BOOL startLocalProcess = TRUE;
 
@@ -2537,7 +2693,14 @@ int wmain(int argc, WCHAR *argv[])
     if (g_NoDataClient)
         goto cleanup;
 
-    if (wcscmp(userName, L"(null)") == 0)
+    // Flag 0x08: the user field names the caller's own token, not an account (fix A, ADR-qrexec 7.2). Tested FIRST, so
+    // that no spelling of that field - "(null)" included - can fall through to this process's own token.
+    if (flags & 0x08)
+    {
+        callerToken = userName;
+        userName = NULL;
+    }
+    else if (wcscmp(userName, L"(null)") == 0)
         userName = NULL;
     if (wcsncmp(commandLine, L"(null)", 6) == 0)
         startLocalProcess = FALSE;
@@ -2629,7 +2792,7 @@ int wmain(int argc, WCHAR *argv[])
         goto cleanup;
     }
 
-    status = StartChild(child, userName, commandLine, interactive, piped);
+    status = StartChild(child, userName, commandLine, interactive, piped, callerToken);
     if (ERROR_SUCCESS != status)
         goto cleanup;
 

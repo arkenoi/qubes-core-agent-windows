@@ -27,6 +27,7 @@
 #include <crtdbg.h>
 #include <PathCch.h>
 #include <strsafe.h>
+#include <sddl.h>
 
 #include "qrexec-agent.h"
 
@@ -111,6 +112,9 @@ struct _connection_info
     HANDLE handle;
     int connect_domain;
     int connect_port;
+    // The caller's token whose handle value this connection's wrapper duplicates (fix A), or NULL. Closed only when
+    // the wrapper has exited (release_connection): closed earlier, the value could be reissued to another token.
+    HANDLE token;
 };
 
 // args for pipe client threads
@@ -511,7 +515,7 @@ cleanup:
 // A full table register_vchan_connection found: its slot count, for ReportTableFull. 0 = none pending.
 static volatile LONG g_TableFullPending = 0;
 
-static DWORD register_vchan_connection(HANDLE handle, int domain, int port)
+static DWORD register_vchan_connection(HANDLE handle, int domain, int port, HANDLE token)
 {
     int used = 0;
 
@@ -527,10 +531,17 @@ static DWORD register_vchan_connection(HANDLE handle, int domain, int port)
         connection_info[i].handle = handle;
         connection_info[i].connect_domain = domain;
         connection_info[i].connect_port = port;
+        connection_info[i].token = token;
         ReleaseSRWLockExclusive(&g_ConnectionsHandlesLock);
         return ERROR_SUCCESS;
     }
     ReleaseSRWLockExclusive(&g_ConnectionsHandlesLock);
+
+    // A caller's token is never closed here: its wrapper may still be about to duplicate it, and a closed value can be
+    // reissued to another token. StartChild refuses a token call on a full table before its wrapper starts, so this
+    // is not reached with one; if it ever were, the handle is left open rather than recycled.
+    if (token)
+        LogError("No free slot for child %p: its caller's token %p is left open", handle, token);
 
     // The table is full. The wrapper is already running and serves its call UNTRACKED: its handle
     // never enters the wait set, so release_connection never runs for it and dom0 gets no
@@ -582,6 +593,12 @@ static void release_connection(int id)
 
     CloseHandle(handle);
     connection_info[id].handle = NULL;
+    // The wrapper has exited, so nothing can duplicate its caller's token any more.
+    if (connection_info[id].token)
+    {
+        CloseHandle(connection_info[id].token);
+        connection_info[id].token = NULL;
+    }
 }
 
 // based on https://stackoverflow.com/a/780024
@@ -1080,6 +1097,53 @@ static PCWSTR NormalizeUserName(IN PCWSTR requested)
 }
 
 /**
+ * @brief The wrapper's user field for a call that runs on its caller's own token (fix A, ADR-qrexec 7.2):
+ *        "<this process's pid>:<token handle, hex>:<the token's user SID>". A caller that is not LocalSystem chooses
+ *        no account any more, so the name it sent goes only to the log: at INFO when it names some other account
+ *        than the caller's own ("SYSTEM", "(null)", another user), at DEBUG when it is the caller's own name.
+ * @param token Primary token of the caller; never LocalSystem's (the pipe server keeps none for LocalSystem).
+ * @param requested The name the caller sent.
+ * @return ERROR_SUCCESS, or the reason the call is refused.
+ */
+static DWORD CallerTokenArgument(IN HANDLE token, IN PCWSTR requested, OUT PWSTR argument, IN size_t cchArgument)
+{
+    union
+    {
+        TOKEN_USER User;
+        BYTE Buffer[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+    } tokenUser;
+    WCHAR account[UNLEN + 1], domain[256];
+    DWORD size, cchAccount = RTL_NUMBER_OF(account), cchDomain = RTL_NUMBER_OF(domain);
+    SID_NAME_USE use;
+    PWSTR sid = NULL;
+    DWORD status;
+
+    if (!GetTokenInformation(token, TokenUser, &tokenUser, sizeof(tokenUser), &size))
+        return win_perror("GetTokenInformation(caller user)");
+    if (IsWellKnownSid(tokenUser.User.User.Sid, WinLocalSystemSid))
+    {
+        LogError("a caller token is LocalSystem's - refused");
+        return ERROR_ACCESS_DENIED;
+    }
+    if (!ConvertSidToStringSidW(tokenUser.User.User.Sid, &sid))
+        return win_perror("ConvertSidToStringSid(caller)");
+
+    if (FAILED(StringCchPrintfW(argument, cchArgument, L"%lu:%Ix:%s", GetCurrentProcessId(), (ULONG_PTR)token, sid)))
+        status = ERROR_INSUFFICIENT_BUFFER;
+    else
+        status = ERROR_SUCCESS;
+
+    if (LookupAccountSidW(NULL, tokenUser.User.User.Sid, account, &cchAccount, domain, &cchDomain, &use) &&
+        requested && !_wcsicmp(requested, account))
+        LogDebug("caller %s ('%s') runs its program on its own token", sid, account);
+    else
+        LogInfo("caller %s is not LocalSystem: the user '%s' it named is not used, its program runs on its own token",
+                sid, requested ? requested : L"");
+    LocalFree(sid);
+    return status;
+}
+
+/**
  * @brief Start qrexec-wrapper process that will handle data vchan and child process I/O.
  * @param domain Data vchan domain.
  * @param port Data vchan port.
@@ -1089,12 +1153,18 @@ static PCWSTR NormalizeUserName(IN PCWSTR requested)
  * @param isServer Determines whether qrexec-wrapper should act as a vchan server.
  * @param piped Determines whether the local executable's I/O should be connected to the data vchan.
  * @param interactive Determines whether the local executable should be run in the interactive session.
+ * @param callerToken NULL: userName chooses the account, as above (dom0's calls and a LocalSystem caller's). Otherwise
+ *                    the primary token of a caller that is not LocalSystem (fix A, ADR-qrexec 7.2): the program runs
+ *                    on it and userName is only logged. Owned by this function in every outcome: kept with the
+ *                    connection slot until the wrapper exits, or closed here when no wrapper was started.
  * @return Error code.
  */
-static DWORD StartChild(int domain, int port, PWSTR userName, PWSTR commandLine, BOOL isServer, BOOL piped, BOOL interactive)
+static DWORD StartChild(int domain, int port, PWSTR userName, PWSTR commandLine, BOOL isServer, BOOL piped, BOOL interactive,
+                        HANDLE callerToken)
 {
     PWSTR command = malloc(MAX_PATH_LONG * sizeof(WCHAR));
     PCWSTR childUser;
+    WCHAR callerArgument[256];
     int flags = 0;
     HANDLE wrapper;
     DWORD status;
@@ -1107,13 +1177,57 @@ static DWORD StartChild(int domain, int port, PWSTR userName, PWSTR commandLine,
     *                      0x01 act as vchan server (default is client)
     *                      0x02 pipe child process' io to vchan (default is not)
     *                      0x04 run the child process in the interactive session (requires that a user is logged on)
+    *                      0x08 user_name is "<agent pid>:<token handle, hex>:<user SID>": run the child on that token
     *             command_line: local program to execute
     */
     if (!command)
+    {
+        if (callerToken)
+            CloseHandle(callerToken);
         return ERROR_OUTOFMEMORY;
+    }
 
-    // every caller - dom0's exec path and the guest's qrexec-client-vm path - resolves the account here
-    childUser = NormalizeUserName(userName);
+    if (callerToken)
+    {
+        // THE CALLER'S OWN TOKEN, NAMED BY HANDLE VALUE AND USER SID. The wrapper duplicates the handle out of this
+        // process and refuses it unless it is a primary token whose user is this SID and not LocalSystem, so a value
+        // that came to name another token cannot be used. The name the caller sent is not written: it chooses nothing.
+        status = CallerTokenArgument(callerToken, userName, callerArgument, RTL_NUMBER_OF(callerArgument));
+        if (ERROR_SUCCESS == status)
+        {
+            // A FREE SLOT BEFORE THE WRAPPER STARTS. register_vchan_connection fails only on a full table, and by
+            // then the wrapper runs untracked - with nothing left to say when its token may be closed. Only
+            // register_vchan_connection fills a slot, and every StartChild runs under g_DaemonCriticalSection, so a
+            // slot free here is still free there.
+            int used = 0;
+
+            AcquireSRWLockShared(&g_ConnectionsHandlesLock);
+            for (int i = 0; i < MAX_FDS; i++)
+                if (connection_info[i].handle != NULL)
+                    used++;
+            ReleaseSRWLockShared(&g_ConnectionsHandlesLock);
+            if (used >= MAX_FDS)
+            {
+                LogError("No free slot for a call to run as its caller (%d of %d slots in use) - '%s' is not started",
+                         used, MAX_FDS, commandLine);
+                InterlockedExchange(&g_TableFullPending, used);
+                status = ERROR_NO_MORE_ITEMS;
+            }
+        }
+        if (ERROR_SUCCESS != status)
+        {
+            CloseHandle(callerToken);
+            free(command);
+            return status;
+        }
+        childUser = callerArgument;
+        flags |= 0x08;
+    }
+    else
+    {
+        // every caller - dom0's exec path and the guest's qrexec-client-vm path - resolves the account here
+        childUser = NormalizeUserName(userName);
+    }
 
     if (isServer)    flags |= 0x01;
     if (piped)       flags |= 0x02;
@@ -1136,7 +1250,12 @@ static DWORD StartChild(int domain, int port, PWSTR userName, PWSTR commandLine,
         if (!isServer)
             LogInfo("QREXECCALL wrapper pid %lu", GetProcessId(wrapper));
         // Propagate: a connection we cannot track is a failed exec, not a silent success.
-        status = register_vchan_connection(wrapper, domain, port);
+        status = register_vchan_connection(wrapper, domain, port, callerToken);
+    }
+    else if (callerToken)
+    {
+        // No wrapper exists, so nothing can name this handle.
+        CloseHandle(callerToken);
     }
     free(command);
     return status;
@@ -1218,7 +1337,18 @@ DWORD HandleServiceConnect(IN const struct msg_header* header)
         goto cleanup;
     }
 
-    status = StartChild(params->connect_domain, params->connect_port, context->UserName, context->CommandLine, TRUE, TRUE, TRUE);
+    // A LocalSystem caller's name chooses the account as before; any other caller's program runs on its own token,
+    // which StartChild owns from here (fix A, ADR-qrexec 7.2). A request with neither never reaches here
+    // (PipeClientThread refuses it); were one to, its name must not choose an account.
+    if (!context->CallerIsLocalSystem && !context->CallerToken)
+    {
+        LogError("request '%S' has no caller identity - not started", params->cmdline);
+        status = ERROR_SUCCESS;
+        goto cleanup;
+    }
+    status = StartChild(params->connect_domain, params->connect_port, context->UserName, context->CommandLine, TRUE, TRUE, TRUE,
+                        context->CallerIsLocalSystem ? NULL : context->CallerToken);
+    context->CallerToken = NULL;
     if (ERROR_SUCCESS != status)
     {
         win_perror("StartChild");
@@ -1235,6 +1365,8 @@ cleanup:
         free(context->ServiceName);
         free(context->UserName);
         free(context->CommandLine);
+        if (context->CallerToken)
+            CloseHandle(context->CallerToken);
     }
     free(context);
     free(params);
@@ -1282,6 +1414,8 @@ DWORD HandleServiceRefused(IN const struct msg_header* header)
     free(context->ServiceName);
     free(context->UserName);
     free(context->CommandLine);
+    if (context->CallerToken)
+        CloseHandle(context->CallerToken);
     free(context);
 
     return ERROR_SUCCESS;
@@ -1378,7 +1512,7 @@ static DWORD HandleExec(IN const struct msg_header* header, BOOL piped)
     if (commandLine)
     {
         // Start the wrapper that will take care of data vchan, launch the child and redirect child's IO to data vchan if piped==TRUE.
-        status = StartChild(exec->connect_domain, exec->connect_port, userName, commandLine, FALSE, piped, interactive);
+        status = StartChild(exec->connect_domain, exec->connect_port, userName, commandLine, FALSE, piped, interactive, NULL);
         if (ERROR_SUCCESS != status)
         {
             LogError("StartChild(%s) failed", commandLine);
@@ -1392,7 +1526,7 @@ static DWORD HandleExec(IN const struct msg_header* header, BOOL piped)
     {
         LogDebug("Parsing the command line failed");
         // parsing failed, most likely unknown service - start the wrapper with dummy command line to send non-zero exit code through data vchan
-        StartChild(exec->connect_domain, exec->connect_port, userName, L"dummy", FALSE, piped, interactive);
+        StartChild(exec->connect_domain, exec->connect_port, userName, L"dummy", FALSE, piped, interactive, NULL);
         status = ERROR_SUCCESS;
     }
 
@@ -1854,6 +1988,8 @@ DWORD WINAPI PipeClientThread(PVOID param)
     context->CommandLine = NULL;
     context->UserName = NULL;
     context->ServiceName = NULL;
+    context->CallerIsLocalSystem = FALSE;
+    context->CallerToken = NULL;
     ZeroMemory(&context->RequestId, sizeof(context->RequestId));
     ZeroMemory(context->TargetDomain, sizeof(context->TargetDomain));
 
@@ -1897,6 +2033,18 @@ DWORD WINAPI PipeClientThread(PVOID param)
         LogError("qrexec-client-vm sent pipe format 0x%x, expected 0x%x (v4) - is it from the same package? request refused",
                  magic, QREXEC_CLIENT_PIPE_MAGIC_V4);
         status = ERROR_INVALID_DATA;
+        goto cleanup;
+    }
+
+    // WHO IS ASKING (fix A, ADR-qrexec 7.2): the account that opened this request's pipe, decided by the pipe server at
+    // its first read, which the magic above came from. A caller whose identity could not be taken - it connected
+    // below impersonation level, or it had closed its end before that read - is refused before anything goes to dom0.
+    status = QpsGetClientToken(ctx->server, ctx->id, &context->CallerIsLocalSystem, &context->CallerToken);
+    if (ERROR_SUCCESS == status && !context->CallerIsLocalSystem && !context->CallerToken)
+        status = ERROR_ACCESS_DENIED;
+    if (ERROR_SUCCESS != status)
+    {
+        LogError("client %lld: the caller's identity could not be taken from its pipe (0x%x) - request refused", ctx->id, status);
         goto cleanup;
     }
 
@@ -2057,6 +2205,8 @@ cleanup:
             free(context->ServiceName);
             free(context->UserName);
             free(context->CommandLine);
+            if (context->CallerToken)
+                CloseHandle(context->CallerToken);
         }
         free(context);
 
@@ -2216,6 +2366,8 @@ DWORD WINAPI ServiceExecutionThread(void* param)
 
     if (ERROR_SUCCESS != status)
         win_perror2(status, "create pipe server");
+    // Every caller's identity is taken from its pipe (fix A); a request without one is refused (PipeClientThread).
+    QpsEnableClientTokens(pipeServer);
 
     LogVerbose("pipe server: %p", pipeServer);
 
