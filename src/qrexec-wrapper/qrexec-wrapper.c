@@ -863,10 +863,11 @@ DWORD StartChild(
             // default_user, which is what the notice says to fix. A call made inside the qube (qrexec-client-vm,
             // where this wrapper is the vchan server) named the account itself; its cause is that caller, not
             // default_user, so it gets the E line and the failure text and no notice.
-            // And only when the refused name IS this qube's default_user (or that cannot be read): dom0's vmupdate
-            // sends a literal 'user' and an explicit -u can name anything, and for those the notice's "set
-            // default_user" would be false. That comparison reads qubesdb, which has no bound, so it is made in the
-            // notice's detached process, never here (NotifyUserMismatch, refusedUser).
+            // And only when the refused name IS this qube's default_user: dom0's vmupdate sends a literal 'user' and
+            // an explicit -u can name anything, and for those the notice's "set default_user" would be false. A
+            // /default-user that is absent sends nothing; one that cannot be read is a qubesdb failure, and sends
+            // nothing either. That comparison reads qubesdb, which has no bound, so it is made in the notice's
+            // detached process, never here (NotifyUserMismatch, refusedUser).
             if (!child->IsVchanServer)
                 NotifyUserMismatch(L"qrexec-wrapper", userName, QWT_USER_MISMATCH_ID, QWT_USER_MISMATCH_CODE,
                                    QWT_USER_MISMATCH_HEADER, QWT_USER_MISMATCH_NEXT, QWT_USER_MISMATCH_CAUSE);
