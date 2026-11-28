@@ -374,6 +374,17 @@ static CHAR g_FailureText[512] = { 0 };
 // still looking at the screen.
 #define QW_LOGON_WAIT_MS (90u * 1000u)
 
+// dom0 vmupdate's download-only pass, as this wrapper receives it. vmupdate sends
+// qubes.VMExec+<encode_for_vmexec(["fakeroot"] + command)> with user="user" (qubes-core-admin-linux
+// vmupdate/qube_connection.py:278-284), and the agent turns it into the definition's text with %1
+// replaced by the argument (qrexec-agent.c InterceptRPCRequest; the definition is this tree's
+// src/qubes-rpc-services/qubes.VMExec, which make-setup.ps1 ships to tools\qubes-rpc). So the
+// command line is this prefix, the rest of the encoded argument, and one closing quote. Built from
+// the source, not from a logged call: a definition that changes stops matching and fails closed.
+#define QWT_VMEXEC_DOWNLOAD_PREFIX                                                                     \
+    L"c:\\windows\\system32\\cmd.exe /c powershell.exe -executionpolicy bypass -noninteractive -file " \
+    L"\"%QUBES_TOOLS%\\qubes-rpc-services\\VMExec.ps1\" \"fakeroot+"
+
 // LAUNCH ON THE CONSOLE SESSION'S OWN TOKEN. No password, no name matching, no LogonUser.
 //
 // WHY THIS EXISTS RATHER THAN CreatePipedProcessAsUser. That helper decides between two paths with
@@ -804,6 +815,21 @@ DWORD StartChild(
                 waitForSession = (wcscmp(commandLine, handler) == 0);
             }
         }
+        // THE SECOND EXCEPTION'S REACH (owner, 2026-11-28, E1: «(b)»): ONLY dom0 vmupdate's download-only pass - a
+        // request from outside the qube naming exactly "user" whose WHOLE command line is the installed qubes.VMExec
+        // handler with an argument that starts "fakeroot+" (QWT_VMEXEC_DOWNLOAD_PREFIX) and is one encoded token:
+        // no quote, space or tab before the closing quote (encode_for_vmexec escapes them all). Not the menu wait,
+        // not StartApp, not any other service: a literal "user" there is refused like any other name.
+        BOOL downloadPass = FALSE;
+        if (wcscmp(sessionUser, userName) != 0 && !child->IsVchanServer && wcscmp(userName, L"user") == 0)
+        {
+            size_t cchPrefix = wcslen(QWT_VMEXEC_DOWNLOAD_PREFIX);
+            size_t cch = wcslen(commandLine);
+
+            downloadPass = (cch > cchPrefix + 1 && wcsncmp(commandLine, QWT_VMEXEC_DOWNLOAD_PREFIX, cchPrefix) == 0 &&
+                            commandLine[cch - 1] == L'"' &&
+                            wcscspn(commandLine + cchPrefix, L"\" \t") == cch - 1 - cchPrefix);
+        }
         if (waitForSession)
         {
             LogInfo("requested user '%s' is not the account signed in to this qube ('%s'): qubes.WaitForSession's "
@@ -814,15 +840,16 @@ DWORD StartChild(
         // THE SECOND EXCEPTION: the literal name "user" (owner, 2026-11-28: «ha! so essentially linux templates with
         // non-standard user are broken? ok, make exception and map "user" as current user. the rest, accepted.»).
         // dom0 sends that literal on its own (vmupdate --download-only, qube_connection.py:278-284, audit F2), so
-        // it runs as the account signed in to this qube, as the old fallback did - for that one name, exact and
-        // case-sensitive (wcscmp), and for no other. Decided behaviour, so INFO and no dom0 notice. An account
-        // literally named "user" matched above and never gets here; with no one signed in, the logon wait above
-        // has already failed the call ("no user is logged on in this qube after ..."), as for any name.
-        else if (wcscmp(sessionUser, userName) != 0 && wcscmp(userName, L"user") == 0)
+        // that pass runs as the account signed in to this qube, as the old fallback did - for that one name, exact and
+        // case-sensitive (wcscmp), and only for that pass (downloadPass above, owner E1 «(b)»). Decided behaviour, so
+        // INFO and no dom0 notice. An account literally named "user" matched above and never gets here; with no one
+        // signed in, the logon wait above has already failed the call ("no user is logged on in this qube after
+        // ..."), as for any name.
+        else if (downloadPass)
         {
-            LogInfo("requested user 'user' is not the account signed in to this qube ('%s'): '%s' runs as '%s' "
-                    "(the literal name 'user' maps to the signed-in account, owner 2026-11-28)",
-                    sessionUser, commandLine, sessionUser);
+            LogInfo("requested user 'user' is not the account signed in to this qube ('%s'): dom0's update download "
+                    "pass '%s' runs as '%s' (the literal name 'user' maps to the signed-in account for that pass "
+                    "only, owner 2026-11-28)", sessionUser, commandLine, sessionUser);
             launchUser = sessionUser;
         }
         else if (wcscmp(sessionUser, userName) != 0)
