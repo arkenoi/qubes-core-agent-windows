@@ -508,6 +508,9 @@ cleanup:
     return status;
 }
 
+// A full table register_vchan_connection found: its slot count, for ReportTableFull. 0 = none pending.
+static volatile LONG g_TableFullPending = 0;
+
 static DWORD register_vchan_connection(HANDLE handle, int domain, int port)
 {
     int used = 0;
@@ -536,8 +539,28 @@ static DWORD register_vchan_connection(HANDLE handle, int domain, int port)
     // will ever wait on it.
     LogError("No free slot for child %p (connection to %d:%d) - %d of %d slots in use",
         handle, domain, port, used, MAX_FDS);
+    // Its Application-log record is written by the main loop once g_DaemonCriticalSection is released (ReportTableFull).
+    InterlockedExchange(&g_TableFullPending, used);
     CloseHandle(handle);
     return ERROR_NO_MORE_ITEMS;
+}
+
+// The first full table in a boot is also written to the Application log, which the death reporter sends to dom0 as an
+// ACTION notice (ADR-qrexec 3, point 1): calls are stuck and no longer tracked, and the qube should be restarted -
+// dom0's data ports for untracked calls stay in use until it is (Cost (1)). register_vchan_connection runs under
+// g_DaemonCriticalSection (every StartChild caller is HandleDaemonMessage), so it only leaves the slot count here; the
+// main loop calls this after it releases that lock, and no call to another service is made under the daemon lock.
+static void ReportTableFull(void)
+{
+    WCHAR detail[64];
+    LONG used = InterlockedExchange(&g_TableFullPending, 0);
+
+    if (!used)
+        return;
+    StringCchPrintfW(detail, RTL_NUMBER_OF(detail), L"%ld of %d slots in use", used, MAX_FDS);
+    LogAppEventFirstInBoot(LOG_APPEVENT_QREXEC_TABLE_FULL,
+        L"The qrexec agent's connection table is full: calls are stuck and no longer tracked, and dom0 is not "
+        L"told when they end. The qube should be restarted.", detail);
 }
 
 static void release_connection(int id)
@@ -1736,6 +1759,7 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
             }
         out:
             LeaveCriticalSection(&g_DaemonCriticalSection);
+            ReportTableFull();
             continue;
         }
 
