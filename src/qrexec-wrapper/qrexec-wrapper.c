@@ -240,14 +240,16 @@ typedef enum {
 static EXIT_REASON g_exitReason = EXIT_REASON_UNSET;
 // When StartChild's process began, for the QREXECCHILD run time.
 static ULONGLONG g_ChildStartedAt = 0;
-// Set when the closed-vchan path has already reported a real loss, WITH the byte count, so
-// the exit path does not report the same teardown a second time. See VchanSendMessage.
+// Set when the closed-vchan path has already reported a real loss, WITH the byte count, by ANY message type, so
+// the pump-at-exit line does not report the same teardown a second time (its data-error arm). See VchanSendMessage.
+// The exit code's two callers do not read it: an output loss is not the exit code's.
 static BOOL g_LossReported = FALSE;
-// Set when VchanSendMessage's own VchanSendBuffer arm has logged its ERROR for a failed EXIT-CODE send
-// (MSG_DATA_EXIT_CODE only), so the caller of that send does not add another (audit of 0dad0d0, C1). Keyed to the
-// exit code (audit of 42c16de, F3): set by any message type, a failed EOF or output send just before the exit code
-// demoted an exit code then lost after a failed wait for ring room - which d53e7c9 keeps an ERROR.
-static BOOL g_SendFailureReported = FALSE;
+// Set when VchanSendMessage has already logged the failure of an EXIT-CODE send (MSG_DATA_EXIT_CODE only) - its
+// closed-vchan arms, or its VchanSendBuffer arms - so that send's caller does not add another (audit of 0dad0d0,
+// C1). VchanSendExitCode clears it. Keyed to the exit code (audit of 42c16de, F3, and of 8cdc856): a latch any
+// message type sets - a failed EOF, an output pump that found the vchan closed - demoted an exit code then lost after
+// a failed wait for ring room, which logs a WARNING at most and which d53e7c9 keeps an ERROR.
+static BOOL g_ExitCodeLossReported = FALSE;
 // WHAT THE DATA ERROR ACTUALLY WAS. EXIT_REASON_DATA_ERROR's name is the literal string "a data
 // error", and the caller below DISCARDED the Win32 status HandleDataMessage had just returned, so
 // the only thing reaching the log was a label. Measured on acceptance run 39476792836, 2026-10-20:
@@ -1216,18 +1218,23 @@ BOOL VchanSendMessage(
         // lines for one truncation - the drain line, this one, and the caller's "sending exit code
         // failed" - three of the five undeclared error lines that cell carried.
         else if (messageType == MSG_DATA_EXIT_CODE && g_exitReason == EXIT_REASON_DRAIN_EXPIRED)
+        {
             LogDebug("vchan already closed with %u byte(s) of %s (msg 0x%x) still to send - the "
                 L"truncated-transfer line above already reported this", cbData, what, messageType);
+            g_ExitCodeLossReported = TRUE;
+        }
         // ONE FAILED STDIN WRITE, ONE ERROR LINE (QREXECAUDITOUT, owner: «one»). After a write to the
         // child's stdin has failed, its ERROR line is already in the log - QioWriteBuffer's
         // "WriteFile failed with error ...", the one ADR-qrexec 5 keeps - and the exit code that then
-        // finds the vchan closed is told here at INFO. The loss is still latched (g_LossReported), so
-        // the exit path does not report it either. Pending child OUTPUT after a failed stdin write is
-        // not this branch: it stays an ERROR below, with the amount. Nor is a call in which a wait for ring room
+        // finds the vchan closed is told here at INFO. The loss is still latched - g_ExitCodeLossReported
+        // for the exit code's two callers, g_LossReported for the pump-at-exit line - so neither reports it
+        // again. Pending child OUTPUT after a failed stdin write is not this branch: it stays an ERROR below,
+        // with the amount. Nor is a call in which a wait for ring room
         // already failed (g_SendRoomWaitFailed): that wait logged a WARNING at most, so this stays the ERROR.
         else if (messageType == MSG_DATA_EXIT_CODE && g_StdinWriteFailed && !g_SendRoomWaitFailed)
         {
             g_LossReported = TRUE;
+            g_ExitCodeLossReported = TRUE;
             LogInfo("vchan already closed with %u byte(s) of %s (msg 0x%x) still to send - that "
                 L"output does not reach the peer; the failed write to the child's stdin is logged above",
                 cbData, what, messageType);
@@ -1243,6 +1250,8 @@ BOOL VchanSendMessage(
             // both lines appeared together, in the same second, for one lost 2-byte reply, and
             // together they breached error_lines_undeclared on two cells.
             g_LossReported = TRUE;
+            if (messageType == MSG_DATA_EXIT_CODE)
+                g_ExitCodeLossReported = TRUE;
             LogError("vchan already closed with %u byte(s) of %s (msg 0x%x) still to send - that "
                 L"output does not reach the peer", cbData, what, messageType);
         }
@@ -1256,7 +1265,7 @@ BOOL VchanSendMessage(
     {
         LogError("VchanSendBuffer(header for %s) failed", what);
         if (messageType == MSG_DATA_EXIT_CODE)
-            g_SendFailureReported = TRUE;
+            g_ExitCodeLossReported = TRUE;
         goto cleanup;
     }
     // Counted for NotePeerTook. A write that fails part-way is not counted: the sum then reads
@@ -1272,7 +1281,7 @@ BOOL VchanSendMessage(
     {
         LogError("VchanSendBuffer(%s) failed", what);
         if (messageType == MSG_DATA_EXIT_CODE)
-            g_SendFailureReported = TRUE;
+            g_ExitCodeLossReported = TRUE;
         goto cleanup;
     }
     g_RingBytesSent += cbData;
@@ -1361,7 +1370,7 @@ BOOL VchanSendExitCode(
         return TRUE;
 
     // Only this send's own failures count for its callers (C1): an earlier output send that failed has its ERROR.
-    g_SendFailureReported = FALSE;
+    g_ExitCodeLossReported = FALSE;
 
     // EOF should be sent before exit code because peer closes vchan after receiving exit code
     LogDebug("sending stderr EOF");
@@ -2592,7 +2601,7 @@ DWORD EventLoop(
                     // One failed stdin write is one ERROR line, QioWriteBuffer's (QREXECAUDITOUT). After a
                     // failed wait for ring room (a WARNING at most) this stays the ERROR below.
                     LogInfo("sending exit code failed - after the failed write to the child's stdin logged above");
-                else if (g_LossReported || g_SendFailureReported)
+                else if (g_ExitCodeLossReported)
                     // VchanSendMessage's "vchan already closed ... still to send" or "VchanSendBuffer(...) failed"
                     // ERROR is this failure's one line.
                     LogDebug("sending exit code failed - the send-failure line above owns this");
@@ -2905,9 +2914,9 @@ cleanup:
                         VchanSendData(child, (const BYTE *)g_FailureText,
                                       (DWORD)strlen(g_FailureText), PTYPE_STDERR);
                     // Its result was discarded. The callee logs a WARNING at most when the peer closed while it
-                    // waited for room, and an ERROR of its own when the vchan was closed already (g_LossReported)
-                    // or a VchanSendBuffer failed (g_SendFailureReported); this is the ERROR for the first.
-                    if (!VchanSendExitCode(child, status) && !g_LossReported && !g_SendFailureReported)
+                    // waited for room, and its own line when the vchan was closed already or a VchanSendBuffer
+                    // failed (g_ExitCodeLossReported, the exit code's own); this is the ERROR for the first.
+                    if (!VchanSendExitCode(child, status) && !g_ExitCodeLossReported)
                         LogError("sending exit code (status %lu) failed", status);
                 }
             }
