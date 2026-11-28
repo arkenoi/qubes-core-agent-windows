@@ -91,6 +91,11 @@ static void NotePeerTook(_In_ int freeSpace)
 // event loop looks at the child's exit before it serves the vchan (AUDIT-qrexec #1).
 static BOOL g_StdinWriteFailed = FALSE;
 
+// Set when a wait for ring room ended without room (VchanWaitForSendSpace: the peer closed the vchan, a WARNING,
+// or our own close, QGAGOINGDOWN at INFO). A loss after that has no ERROR line of its own, so the exit code's loss
+// lines stay ERROR even after a failed stdin write (QREXECAUDITOUT).
+static BOOL g_SendRoomWaitFailed = FALSE;
+
 // Set by InitVchan when it returns a vchan server that no data client connected to. No hello was
 // sent on it, and wmain goes straight to the cleanup that closes it (AUDIT-qrexec #8).
 static BOOL g_NoDataClient = FALSE;
@@ -1121,6 +1126,8 @@ static BOOL VchanWaitForSendSpace(
     }
 
 done:
+    if (!status)
+        g_SendRoomWaitFailed = TRUE;
     // NOTHING TO UNDO HERE ANY MORE, and that is the point of the change. This used to own a
     // DuplicateHandle of the vchan's event and hand a consumed wake back on the way out, because it
     // was waiting on an object two other loops also waited on and one that libvchan_close could close
@@ -1209,8 +1216,9 @@ BOOL VchanSendMessage(
         // "WriteFile failed with error ...", the one ADR-qrexec 5 keeps - and the exit code that then
         // finds the vchan closed is told here at INFO. The loss is still latched (g_LossReported), so
         // the exit path does not report it either. Pending child OUTPUT after a failed stdin write is
-        // not this branch: it stays an ERROR below, with the amount.
-        else if (messageType == MSG_DATA_EXIT_CODE && g_StdinWriteFailed)
+        // not this branch: it stays an ERROR below, with the amount. Nor is a call in which a wait for ring room
+        // already failed (g_SendRoomWaitFailed): that wait logged a WARNING at most, so this stays the ERROR.
+        else if (messageType == MSG_DATA_EXIT_CODE && g_StdinWriteFailed && !g_SendRoomWaitFailed)
         {
             g_LossReported = TRUE;
             LogInfo("vchan already closed with %u byte(s) of %s (msg 0x%x) still to send - that "
@@ -2566,8 +2574,9 @@ DWORD EventLoop(
                 // shape killed in CreatePipedProcessAsCurrentUser on 2026-10-16.
                 if (g_exitReason == EXIT_REASON_DRAIN_EXPIRED)
                     LogDebug("sending exit code failed - the truncated-transfer line above owns this");
-                else if (g_StdinWriteFailed)
-                    // One failed stdin write is one ERROR line, QioWriteBuffer's (QREXECAUDITOUT).
+                else if (g_StdinWriteFailed && !g_SendRoomWaitFailed)
+                    // One failed stdin write is one ERROR line, QioWriteBuffer's (QREXECAUDITOUT). After a
+                    // failed wait for ring room (a WARNING at most) this stays the ERROR below.
                     LogInfo("sending exit code failed - after the failed write to the child's stdin logged above");
                 else
                     LogError("sending exit code failed");
