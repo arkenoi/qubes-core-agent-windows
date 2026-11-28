@@ -105,13 +105,41 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id)
 // refused call must get its answer now). It reads /default-user with the route's own reader
 // (Get-QwtNotifyQubesDbValue, qdb P/Invoke) and re-decodes its ANSI string as the UTF-8 qubesdb holds, then trims the
 // trailing CR/LF/space as wait-for-logon does. The refused name comes from the environment variable, never from this
-// text. Equal: the notice. Read failed (absent and failed are one answer, $null): the notice anyway - the refusal is
-// real and a lost notice is worse than generic advice. Different: no notice, an INFO outcome.
+// text. Equal: the notice. Different: no notice, an INFO outcome. NOT READ (open failed, key absent or empty, read
+// failed - the reader returns $null for each): FATAL, as every qubesdb failure is in this product (owner,
+// 2026-11-28: «qubesdb failures are, again, fatal, we do not expect a qube to operate normally when it happens and do
+// not want any graceful fallbacks. stop building fallbacks that degrade the state.»). Handled as the agents handle
+// one - an E line and the process fails (gui-agent Init's "qdb_open (Init)", qrexec-agent's WaitForQdb returning an
+// error that ends the service) - so no notice is decided from it, nothing is recorded, and the process exits 1.
+// A read that BLOCKS has no emitter at all: the process waits, and nothing reports it.
 #define QWT_REFUSED_USER_ENV L"QWT_REFUSED_USER"
+
+// THE IN-FLIGHT CLAIM (audit 2026-11-28, F1 and F2). One Global named mutex per notice id. The C side creates it
+// before it spawns: CreateMutex is the atomic test - ERROR_ALREADY_EXISTS means a notice process for this id is
+// alive - and the handle is duplicated into the child, so the object lives exactly as long as that process does.
+// The object's EXISTENCE is the in-flight guard: qrexec-wrapper does not spawn while it exists; wait-for-logon always
+// spawns. Its OWNERSHIP is the claim, and it is separate: the child takes it (WaitOne, no timeout) only after its
+// default_user read and holds it across Send-QwtError's marker read and marker write, so two senders can no longer
+// both find the marker absent, and a child still reading qubesdb never holds the claim another sender needs.
+#define QWT_NOTIFY_MUTEX_PREFIX L"Global\\QwtNotify.wait-for-logon."
+
+// THE TERMINAL NO-RECORD OUTCOMES, per boot (F2). The route writes its record only on its way to a send, so an
+// outcome that ends without one - not-sent:unequal, suppressed:cap, rejected:*, unavailable:helper-absent, a
+// failure before the record - would otherwise start one more process on every refused call. They are kept under a
+// VOLATILE key (gone at the next boot, like the route's NotifyErrBoot): the outcome as the value named by the id,
+// and for not-sent:unequal the refused name under Unequal, because a different name may still be default_user.
+// Written by the child before it releases the claim; a child that cannot write it (no HKLM access) writes nothing.
+#define QWT_TERMINAL_KEY L"SOFTWARE\\Invisible Things Lab\\Qubes Tools\\UserMismatchNotify"
+#define QWT_TERMINAL_MARKER                                                                                           \
+    L"if ($s -ne 'send' -and $s -ne 'suppressed:duplicate' -and $s -ne 'failed:qubesdb') { try { "                    \
+    L"$hk = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64); " \
+    L"$vk = $hk.CreateSubKey('" QWT_TERMINAL_KEY L"', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); " \
+    L"if ($s -eq 'not-sent:unequal') { $uk = $vk.CreateSubKey('Unequal', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); $uk.SetValue($r, $s); $uk.Close() } " \
+    L"else { $vk.SetValue('%s', $s) }; $vk.Close(); $hk.Close() } catch { } }; "
 #define QWT_DEFAULT_USER_GATE                                                                                        \
     L"$r = [string]$env:QWT_REFUSED_USER; $du = Get-QwtNotifyQubesDbValue '/default-user'; "                          \
     L"if ($du) { $du = [Text.Encoding]::UTF8.GetString([Text.Encoding]::Default.GetBytes($du)).TrimEnd([char[]]@(13,10,32)) }; " \
-    L"if (-not $du) { $g = ' (qubesdb /default-user absent or unread: sent anyway, the refusal is real)' } "          \
+    L"if (-not $du) { $go = $false; $q = $true; $g = ' (qubesdb /default-user could not be read: a qubesdb failure is fatal, and no notice is decided from it)' } " \
     L"elseif ($du -ceq $r) { $g = ' (the refused name is this qube default_user)' } "                                 \
     L"else { $go = $false; $g = ' (the refused name is not this qube default_user: the caller named it, no notice)' }; "
 
@@ -120,14 +148,19 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
 {
     WCHAR binDir[MAX_PATH] = { 0 };
     WCHAR powershell[MAX_PATH] = { 0 };
-    WCHAR commandLine[4096];
+    WCHAR commandLine[8192];   // the composed -Command is about 3700 characters with the claim and the gate (2026-11-28)
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = { 0 };
     // wait-for-logon writes one log a day; qrexec-wrapper writes one per process (qrexec-wrapper-<date>-<time>-<pid>.log).
     const WCHAR *logTail = (wcscmp(reporter, L"wait-for-logon") == 0) ? L".log" : L"-*.log";
     DWORD status;
+    DWORD spawnError = ERROR_SUCCESS;
     HRESULT hr;
     BOOL started;
+    HKEY terminal = NULL;
+    WCHAR mutexName[96] = { 0 };
+    HANDLE claim = NULL;
+    HANDLE childClaim = NULL;
 
     // A BURST STARTS ONE ROUTE, NOT ONE PER CALL, once dom0 has been told: a menu or icon sync on a mismatched qube
     // is many refused calls, and each would start a PowerShell that compiles the qubesdb reader. Only for a refused
@@ -138,25 +171,54 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
                 "boot's token) - the notification route is not started again", id);
         return;
     }
+    if (refusedUser && RegOpenKeyExW(HKEY_LOCAL_MACHINE, QWT_TERMINAL_KEY, 0, KEY_READ | KEY_WOW64_64KEY,
+                                     &terminal) == ERROR_SUCCESS)
+    {
+        BOOL ended = (RegQueryValueExW(terminal, id, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+        HKEY unequal = NULL;
+
+        if (!ended && RegOpenKeyExW(terminal, L"Unequal", 0, KEY_READ | KEY_WOW64_64KEY, &unequal) == ERROR_SUCCESS)
+        {
+            ended = (RegQueryValueExW(unequal, refusedUser, NULL, NULL, NULL, NULL) == ERROR_SUCCESS);
+            RegCloseKey(unequal);
+        }
+        RegCloseKey(terminal);
+        if (ended)
+        {
+            LogInfo("user mismatch: this boot's notice process for wait-for-logon.%s, or for this name, already ended "
+                    "without a record (HKLM\\SOFTWARE\\Invisible Things Lab\\Qubes Tools\\UserMismatchNotify; its outcome is in wait-for-logon-notify-<date>.log) "
+                    "- the notification route is not started again", id);
+            return;
+        }
+    }
 
     hr = StringCchPrintfW(commandLine, RTL_NUMBER_OF(commandLine),
         L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
         L"try { . .\\log.ps1; $QwtNotifyLog = { param($m) $null = Write-QwtLogLine I $m -Module 'wait-for-logon-notify' } } catch { }; "
-        L"$s = 'unavailable:helper-absent'; $g = ''; "
+        L"$s = 'unavailable:helper-absent'; $g = ''; $m = $null; $held = $false; $q = $false; "
+        // THE CLAIM: one sender at a time per id, around Send-QwtError, so the route's marker read (:423) and write
+        // (:437) are never interleaved by a second sender. No timeout: a waiter waits for the holder. A Mutex that
+        // cannot be opened (a non-SYSTEM caller in another session) leaves this process unguarded.
+        L"try { $m = New-Object Threading.Mutex($false, '" QWT_NOTIFY_MUTEX_PREFIX L"%s') } catch { $m = $null }; "
+        L"try { "
         L"if (Test-Path -LiteralPath .\\qwt-notify-error.ps1) { try { . .\\qwt-notify-error.ps1; "
         L"$ev = 'the %s log'; try { $ev = Join-Path (Get-QwtLogDir) ('%s-' + (Get-Date -Format yyyyMMdd) + '%s') } catch { }; "
         L"$go = $true; %s"
-        L"if ($go) { $s = Send-QwtError -Component 'wait-for-logon' -Id '%s' -Severity ACTION "
+        L"if ($go) { if ($m) { try { $held = $m.WaitOne() } catch [Threading.AbandonedMutexException] { $held = $true } }; "
+        L"$s = Send-QwtError -Component 'wait-for-logon' -Id '%s' -Severity ACTION "
         L"-Header '%s' "
         L"-Next '%s' "
         L"-Cause '%s' "
         L"-Tech (Format-QwtNotifyTechLine -Subject '%s.exe' -Code '%s' -Count 'reported once per boot' -Evidence $ev) "
-        L"} else { $s = 'not-sent:unequal' } "
+        L"} elseif ($q) { $s = 'failed:qubesdb' } else { $s = 'not-sent:unequal' } "
         L"} catch { $s = 'failed: ' + $_.Exception.Message } }; "
+        QWT_TERMINAL_MARKER
+        L"} finally { if ($held) { try { $m.ReleaseMutex() } catch { } } }; "
         L"$lv = 'I'; $tail = ''; if ($s -ne 'send' -and $s -ne 'suppressed:duplicate' -and $s -ne 'not-sent:unequal') { $lv = 'E'; $tail = ' - dom0 was NOT notified of the user mismatch; the %s log carries it' }; "
-        L"try { $null = Write-QwtLogLine $lv ('dom0 notification wait-for-logon.%s from %s: ' + $s + $g + $tail) -Module 'wait-for-logon-notify' } catch { }\"",
-        reporter, reporter, logTail, refusedUser ? QWT_DEFAULT_USER_GATE : L"", id, header, next, cause, reporter, code,
-        reporter, id, reporter);
+        L"try { $null = Write-QwtLogLine $lv ('dom0 notification wait-for-logon.%s from %s: ' + $s + $g + $tail) -Module 'wait-for-logon-notify' } catch { }; "
+        L"if ($q) { exit 1 }\"",
+        id, reporter, reporter, logTail, refusedUser ? QWT_DEFAULT_USER_GATE : L"", id, header, next, cause, reporter,
+        code, id, reporter, id, reporter);
     if (FAILED(hr))
     {
         LogError("the notification command line for '%s' does not fit its buffer (0x%x) - dom0 is NOT notified "
@@ -181,21 +243,47 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
         win_perror("ExpandEnvironmentStrings(powershell) - dom0 is NOT notified of the user mismatch");
         return;
     }
+    // The claim, created immediately before the spawn so that no return below leaves it open. A creation that fails
+    // (a caller without SeCreateGlobalPrivilege) leaves the spawn unguarded, as before; the child then tries itself.
+    if (FAILED(StringCchPrintfW(mutexName, RTL_NUMBER_OF(mutexName), QWT_NOTIFY_MUTEX_PREFIX L"%s", id)))
+        mutexName[0] = L'\0';
+    claim = mutexName[0] ? CreateMutexW(NULL, FALSE, mutexName) : NULL;
+    if (claim && GetLastError() == ERROR_ALREADY_EXISTS && refusedUser)
+    {
+        CloseHandle(claim);
+        LogInfo("user mismatch: a notice process for wait-for-logon.%s is already running (Global mutex %s) - the "
+                "notification route is not started again", id, mutexName);
+        return;
+    }
     // The refused name reaches the detached process ONLY as an environment variable it inherits: it comes from dom0
     // or another qube, so it must never become text of the -Command line. Set for this one CreateProcess and cleared.
     if (refusedUser && !SetEnvironmentVariableW(QWT_REFUSED_USER_ENV, refusedUser))
     {
         win_perror("SetEnvironmentVariable(QWT_REFUSED_USER) - dom0 is NOT notified of the user mismatch");
+        if (claim)
+            CloseHandle(claim);
         return;
     }
-    started = CreateProcessW(powershell, commandLine, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, binDir, &si, &pi);
+    // Suspended, so the claim is in the child before it can run and end.
+    started = CreateProcessW(powershell, commandLine, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, NULL,
+                             binDir, &si, &pi);
+    if (!started)
+        spawnError = GetLastError();   // saved before SetEnvironmentVariable below can overwrite it (audit F6)
     if (refusedUser)
         SetEnvironmentVariableW(QWT_REFUSED_USER_ENV, NULL);
     if (!started)
     {
-        win_perror("CreateProcess(powershell) - dom0 is NOT notified of the user mismatch");
+        win_perror2(spawnError, "CreateProcess(powershell) - dom0 is NOT notified of the user mismatch");
+        if (claim)
+            CloseHandle(claim);
         return;
     }
+    if (claim && !DuplicateHandle(GetCurrentProcess(), claim, pi.hProcess, &childClaim, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        LogWarning("the in-flight claim %s could not be handed to the notice process (0x%x): until that process opens "
+                   "it itself, a second notice process may start", mutexName, GetLastError());
+    ResumeThread(pi.hThread);
+    if (claim)
+        CloseHandle(claim);
     LogInfo("user mismatch: the dom0 notification route started (powershell pid %lu, not waited for; "
             "its outcome goes to wait-for-logon-notify-<date>.log)", pi.dwProcessId);
     CloseHandle(pi.hThread);

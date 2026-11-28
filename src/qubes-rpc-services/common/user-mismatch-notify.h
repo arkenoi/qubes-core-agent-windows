@@ -40,8 +40,11 @@
 // names the program in the technical line and the log that holds the detail: L"wait-for-logon" (its
 // wait-for-logon-<date>.log) or L"qrexec-wrapper" (its qrexec-wrapper-<date>-*.log). Every argument but refusedUser
 // is a compile-time constant with no quote or angle bracket.
-// refusedUser: NULL from wait-for-logon (sent as before). From qrexec-wrapper, the name it refused: the route is then
-// not started when dom0 was already told this boot, and the detached process sends the notice only when that name is
+// Both callers' processes hold a Global named mutex per id across the route's marker read and write, so two senders
+// never both send. refusedUser: NULL from wait-for-logon (always started; its process waits its turn). From
+// qrexec-wrapper, the name it refused: the route is then not started when dom0 was already told this boot, while a
+// notice process for the id is running, or after a terminal no-record outcome this boot (for the id, or for this
+// name when it was not default_user), and the detached process sends the notice only when that name is
 // this qube's qubesdb /default-user, or when /default-user cannot be read. The name reaches that process only through
 // its environment, never its command line.
 void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const WCHAR *id, const WCHAR *code,
