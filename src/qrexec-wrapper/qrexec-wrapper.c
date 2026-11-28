@@ -45,6 +45,8 @@
 #include <exec.h>
 #include <qubes-io.h>
 
+#include "../qubes-rpc-services/common/user-mismatch-notify.h"
+
 // How long the DRAIN after the child exits waits with no output moving before the exit code goes
 // out and the peer closes the vchan. It runs from the later of the drain's start and the last time the
 // peer was seen to take output out of the ring (g_LastPeerTookTick, AUDIT-qrexec #4). So it is an idle
@@ -784,6 +786,16 @@ DWORD StartChild(
             LogError("requested user '%s' is not the account signed in to this qube ('%s'): service '%s' is not "
                      "started. Set the qube's default_user in dom0 to the Windows account "
                      "(qvm-prefs <qube> default_user %s)", userName, sessionUser, commandLine, sessionUser);
+            // LOUD includes dom0 (ADR-windows decision 0; owner 2026-11-28, N1: «recommendations accepted»): the
+            // EXISTING default-user-mismatch notice, through the same route as wait-for-logon's. The route keeps one
+            // per boot for that id, so a boot that already gave it answers suppressed:duplicate. Not waited for.
+            // ONLY FOR A CALL FROM OUTSIDE THE QUBE: dom0 or another qube named the user, and that name is dom0's
+            // default_user, which is what the notice says to fix. A call made inside the qube (qrexec-client-vm,
+            // where this wrapper is the vchan server) named the account itself; its cause is that caller, not
+            // default_user, so it gets the E line and the failure text and no notice.
+            if (!child->IsVchanServer)
+                NotifyUserMismatch(L"qrexec-wrapper", QWT_USER_MISMATCH_ID, QWT_USER_MISMATCH_CODE,
+                                   QWT_USER_MISMATCH_HEADER, QWT_USER_MISMATCH_NEXT, QWT_USER_MISMATCH_CAUSE);
             return ERROR_NO_SUCH_LOGON_SESSION;
         }
     }

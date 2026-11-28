@@ -36,84 +36,9 @@ WCHAR *g_expectedUser;
 BOOL g_sessionFound = FALSE;
 BOOL g_mismatchSaid = FALSE;
 
-// The loud half of a user mismatch (owner, 2026-11-17: "it probably should give a loud warning
-// when user does not match"). A log line is not loud: qrexec-wrapper writes the same text on every
-// user service of such a guest, and the reporter's 26H2 logs held 118 of them that nobody saw. So
-// the mismatch goes to dom0 through the product's ONE error route, qwt-notify-error.ps1 in bin
-// (docs/DESIGN-error-notify.md): ACTION, the service.notify-errors gate, one notification per boot
-// for this id, the per-boot cap and the redaction all live there and none of it is copied here.
-// The text is templated - the route refuses values read from the system - so the two account names
-// stay in this program's log line. Started hidden, in bin, and NOT waited for: the wait never
-// depends on it. The route's outcome is logged to wait-for-logon-notify-<date>.log via bin\log.ps1,
-// as the installer's notices log theirs: an ERROR unless it was sent or is this boot's duplicate.
-// No angle-bracket placeholders in the text: dom0's notification server may read them as markup.
-// Jev on this transport (0.67) and on once per boot (0.56) was under the floor - not verdicts; the
-// route was chosen because it already holds every rule a second copy would have to repeat.
-// TWO MESSAGES SHARE IT (2026-11-17): the id, code and three texts are arguments, so the qubesdb
-// difference reported from wWinMain takes this same route rather than a second copy of it (owner:
-// "it means you should not design a new mechanism for it"). Every caller passes compile-time
-// constants with no quote or angle bracket, so the command line is built here and nothing read
-// from the system reaches it. CheckSession's call passes today's id, code and texts unchanged.
-static void NotifyUserMismatch(const WCHAR *id, const WCHAR *code, const WCHAR *header,
-                               const WCHAR *next, const WCHAR *cause)
-{
-    WCHAR binDir[MAX_PATH] = { 0 };
-    WCHAR powershell[MAX_PATH] = { 0 };
-    WCHAR commandLine[4096];
-    STARTUPINFOW si = { sizeof(si) };
-    PROCESS_INFORMATION pi = { 0 };
-    DWORD status;
-    HRESULT hr;
-
-    hr = StringCchPrintfW(commandLine, RTL_NUMBER_OF(commandLine),
-        L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
-        L"try { . .\\log.ps1; $QwtNotifyLog = { param($m) $null = Write-QwtLogLine I $m -Module 'wait-for-logon-notify' } } catch { }; "
-        L"$s = 'unavailable:helper-absent'; "
-        L"if (Test-Path -LiteralPath .\\qwt-notify-error.ps1) { try { . .\\qwt-notify-error.ps1; "
-        L"$ev = 'the wait-for-logon log'; try { $ev = Join-Path (Get-QwtLogDir) ('wait-for-logon-' + (Get-Date -Format yyyyMMdd) + '.log') } catch { }; "
-        L"$s = Send-QwtError -Component 'wait-for-logon' -Id '%s' -Severity ACTION "
-        L"-Header '%s' "
-        L"-Next '%s' "
-        L"-Cause '%s' "
-        L"-Tech (Format-QwtNotifyTechLine -Subject 'wait-for-logon.exe' -Code '%s' -Count 'reported once per boot' -Evidence $ev) "
-        L"} catch { $s = 'failed: ' + $_.Exception.Message } }; "
-        L"$lv = 'I'; $tail = ''; if ($s -ne 'send' -and $s -ne 'suppressed:duplicate') { $lv = 'E'; $tail = ' - dom0 was NOT notified of the user mismatch; the wait-for-logon log carries it' }; "
-        L"try { $null = Write-QwtLogLine $lv ('dom0 notification wait-for-logon.%s: ' + $s + $tail) -Module 'wait-for-logon-notify' } catch { }\"",
-        id, header, next, cause, code, id);
-    if (FAILED(hr))
-    {
-        LogError("the notification command line for '%s' does not fit its buffer (0x%x) - dom0 is NOT notified "
-                 "of the user mismatch", id, hr);
-        return;
-    }
-
-    status = CfgReadString(NULL, L"InstallDir", binDir, RTL_NUMBER_OF(binDir), NULL);
-    if (status != ERROR_SUCCESS)
-    {
-        win_perror2(status, "CfgReadString(InstallDir) - dom0 is NOT notified of the user mismatch");
-        return;
-    }
-    if (!PathAppendW(binDir, L"bin"))
-    {
-        LogError("the tools bin directory does not fit a path - dom0 is NOT notified of the user mismatch");
-        return;
-    }
-    if (!ExpandEnvironmentStringsW(L"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-                                   powershell, RTL_NUMBER_OF(powershell)))
-    {
-        win_perror("ExpandEnvironmentStrings(powershell) - dom0 is NOT notified of the user mismatch");
-        return;
-    }
-    if (!CreateProcessW(powershell, commandLine, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, binDir, &si, &pi))
-    {
-        win_perror("CreateProcess(powershell) - dom0 is NOT notified of the user mismatch");
-        return;
-    }
-    LogInfo("user mismatch: the dom0 notification route started (powershell pid %lu, not waited for; "
-            "its outcome goes to wait-for-logon-notify-<date>.log)", pi.dwProcessId);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-}
+// NotifyUserMismatch, the loud half of a user mismatch, is shared with qrexec-wrapper since 2026-11-28 (owner N1):
+// ../common/user-mismatch-notify.c, moved there unchanged but for the reporting program's name.
+#include "../common/user-mismatch-notify.h"
 
 BOOL CheckSession(DWORD	sessionId)
 {
@@ -136,7 +61,7 @@ BOOL CheckSession(DWORD	sessionId)
     // He has since said he changed the account himself, so a mismatch is a setting to correct in
     // dom0 (qvm-prefs <qube> default_user <account>), not a case to absorb here. What changes from
     // stock is that it is no longer silent: the first mismatched session of this call is said in
-    // the log, naming both accounts, and reported to dom0 (NotifyUserMismatch above).
+    // the log, naming both accounts, and reported to dom0 (NotifyUserMismatch, ../common/user-mismatch-notify.c).
     if (wcscmp(userName, g_expectedUser) == 0)
     {
         g_sessionFound = TRUE;
@@ -148,10 +73,8 @@ BOOL CheckSession(DWORD	sessionId)
                    "returns only when '%s' signs in, so dom0's app menu starts nothing in this qube "
                    "until its default_user names this guest's account", g_expectedUser, userName,
                    g_expectedUser);
-        NotifyUserMismatch(L"default-user-mismatch", L"QWTUSERMISMATCH",
-            L"App menu entries start nothing in this qube",
-            L"They wait for the account that dom0 names as this qube default_user, and that account is not the one signed in here. Fix it in dom0 with qvm-prefs: set this qube default_user to the name of your Windows account.",
-            L"Cause: default_user does not name the Windows account signed in to this qube.");
+        NotifyUserMismatch(L"wait-for-logon", QWT_USER_MISMATCH_ID, QWT_USER_MISMATCH_CODE,
+            QWT_USER_MISMATCH_HEADER, QWT_USER_MISMATCH_NEXT, QWT_USER_MISMATCH_CAUSE);
     }
 
     WTSFreeMemory(userName);
@@ -383,7 +306,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrevInst, _In_ W
         {
             LogWarning("the caller sent user '%s' but this qube's qubesdb /default-user is '%s' - waiting for "
                        "'%s', as Linux qubes.WaitForSession does", g_expectedUser, qdbUser, qdbUser);
-            NotifyUserMismatch(L"default-user-changed", L"QWTUSERCHANGED",
+            NotifyUserMismatch(L"wait-for-logon", L"default-user-changed", L"QWTUSERCHANGED",
                 L"App menu entries wait for a different account than dom0 named",
                 L"This qube waits for the default_user in its own qubesdb, which differs from the name dom0 sent with this call. If default_user was changed in dom0 while this qube runs, restart the qube.",
                 L"Cause: the name dom0 sent differs from this qube qubesdb default-user.");

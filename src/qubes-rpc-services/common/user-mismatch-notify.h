@@ -1,0 +1,41 @@
+/*
+ * The Qubes OS Project, http://www.qubes-os.org
+ *
+ * Copyright (c) Invisible Things Lab
+ *
+ * This program is free software; you can redistribute it and/or
+ * modify it under the terms of the GNU General Public License
+ * as published by the Free Software Foundation; either version 2
+ * of the License, or (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+ *
+ * You should have received a copy of the GNU General Public License
+ * along with this program; if not, write to the Free Software
+ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
+ *
+ */
+
+#pragma once
+#include <windows.h>
+
+// THE default-user-mismatch NOTICE, ONE COPY (ADR-windows decision 0). wait-for-logon's session check and
+// qrexec-wrapper's name refusal both send it, with these texts, through the same route and under the same
+// Component.Id, so the route's once-per-boot record makes the first of them in a boot the one notice and answers
+// the other suppressed:duplicate (owner 2026-11-28, N1: «recommendations accepted»).
+#define QWT_USER_MISMATCH_ID     L"default-user-mismatch"
+#define QWT_USER_MISMATCH_CODE   L"QWTUSERMISMATCH"
+#define QWT_USER_MISMATCH_HEADER L"App menu entries start nothing in this qube"
+#define QWT_USER_MISMATCH_NEXT   L"They wait for the account that dom0 names as this qube default_user, and that account is not the one signed in here. Fix it in dom0 with qvm-prefs: set this qube default_user to the name of your Windows account."
+#define QWT_USER_MISMATCH_CAUSE  L"Cause: default_user does not name the Windows account signed in to this qube."
+
+// Starts the product's error route (bin\qwt-notify-error.ps1, Send-QwtError) hidden and does not wait for it.
+// The notice is always sent as Component 'wait-for-logon' (the route's dedupe key is Component.Id); reporter
+// names the program in the technical line and the log that holds the detail: L"wait-for-logon" (its
+// wait-for-logon-<date>.log) or L"qrexec-wrapper" (its qrexec-wrapper-<date>-*.log). Every argument is a
+// compile-time constant with no quote or angle bracket.
+void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *id, const WCHAR *code, const WCHAR *header,
+                        const WCHAR *next, const WCHAR *cause);

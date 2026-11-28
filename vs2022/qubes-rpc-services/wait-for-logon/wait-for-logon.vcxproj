@@ -15,6 +15,10 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\..\src\qubes-rpc-services\wait-for-logon\wait-for-logon.c" />
+    <ClCompile Include="..\..\..\src\qubes-rpc-services\common\user-mismatch-notify.c" />
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\..\..\src\qubes-rpc-services\common\user-mismatch-notify.h" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>16.0</VCProjectVersion>
