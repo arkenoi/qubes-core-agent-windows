@@ -35,7 +35,11 @@
 // Starts the product's error route (bin\qwt-notify-error.ps1, Send-QwtError) hidden and does not wait for it.
 // The notice is always sent as Component 'wait-for-logon' (the route's dedupe key is Component.Id); reporter
 // names the program in the technical line and the log that holds the detail: L"wait-for-logon" (its
-// wait-for-logon-<date>.log) or L"qrexec-wrapper" (its qrexec-wrapper-<date>-*.log). Every argument is a
-// compile-time constant with no quote or angle bracket.
-void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *id, const WCHAR *code, const WCHAR *header,
-                        const WCHAR *next, const WCHAR *cause);
+// wait-for-logon-<date>.log) or L"qrexec-wrapper" (its qrexec-wrapper-<date>-*.log). Every argument but refusedUser
+// is a compile-time constant with no quote or angle bracket.
+// refusedUser: NULL from wait-for-logon (sent as before). From qrexec-wrapper, the name it refused: the route is then
+// not started when dom0 was already told this boot, and the detached process sends the notice only when that name is
+// this qube's qubesdb /default-user, or when /default-user cannot be read. The name reaches that process only through
+// its environment, never its command line.
+void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const WCHAR *id, const WCHAR *code,
+                        const WCHAR *header, const WCHAR *next, const WCHAR *cause);

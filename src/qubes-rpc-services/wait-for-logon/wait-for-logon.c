@@ -73,7 +73,7 @@ BOOL CheckSession(DWORD	sessionId)
                    "returns only when '%s' signs in, so dom0's app menu starts nothing in this qube "
                    "until its default_user names this guest's account", g_expectedUser, userName,
                    g_expectedUser);
-        NotifyUserMismatch(L"wait-for-logon", QWT_USER_MISMATCH_ID, QWT_USER_MISMATCH_CODE,
+        NotifyUserMismatch(L"wait-for-logon", NULL, QWT_USER_MISMATCH_ID, QWT_USER_MISMATCH_CODE,
             QWT_USER_MISMATCH_HEADER, QWT_USER_MISMATCH_NEXT, QWT_USER_MISMATCH_CAUSE);
     }
 
@@ -306,7 +306,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrevInst, _In_ W
         {
             LogWarning("the caller sent user '%s' but this qube's qubesdb /default-user is '%s' - waiting for "
                        "'%s', as Linux qubes.WaitForSession does", g_expectedUser, qdbUser, qdbUser);
-            NotifyUserMismatch(L"wait-for-logon", L"default-user-changed", L"QWTUSERCHANGED",
+            NotifyUserMismatch(L"wait-for-logon", NULL, L"default-user-changed", L"QWTUSERCHANGED",
                 L"App menu entries wait for a different account than dom0 named",
                 L"This qube waits for the default_user in its own qubesdb, which differs from the name dom0 sent with this call. If default_user was changed in dom0 while this qube runs, restart the qube.",
                 L"Cause: the name dom0 sent differs from this qube qubesdb default-user.");

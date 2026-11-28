@@ -45,6 +45,9 @@
 #include <exec.h>
 #include <qubes-io.h>
 
+#include <config.h>
+#include <utf8-conv.h>
+
 #include "../qubes-rpc-services/common/user-mismatch-notify.h"
 
 // How long the DRAIN after the child exits waits with no output moving before the exit code goes
@@ -776,16 +779,69 @@ DWORD StartChild(
             LogError("the interactive session has no readable user name; service '%s' is not started", commandLine);
             return ERROR_LOGON_FAILURE;
         }
-        if (wcscmp(sessionUser, userName) != 0)
+        // ONE EXCEPTION: qubes.WaitForSession. dom0's menu sends it with no user, so qrexec-daemon fills in
+        // default_user, and refusing it would stop wait-for-logon from ever running on a mismatched qube - the program
+        // that decision 0 measured deciding, waiting and telling dom0 (audit F1, 2026-11-28). It runs on THIS
+        // SERVICE'S OWN SYSTEM TOKEN, as a SYSTEM/root request does, never on the signed-in account's: wait-for-logon
+        // only enumerates sessions and reads qubesdb (WTSQuerySessionInformation, WTSRegisterSessionNotification
+        // NOTIFY_FOR_ALL_SESSIONS, qdb_read), and it runs nothing for anyone. The coordinator's choice of exception,
+        // put to the owner. The wrapper never sees the service name: it gets the handler command the agent resolved
+        // (qrexec-agent.c InterceptRPCRequest). So the WHOLE command line must equal the installed handler, built the
+        // agent's way - the tools directory's qubes-rpc-services (QREXEC_RPC_HANDLER_DIR, qrexec-agent.h:47)
+        // \wait-for-logon.exe, PathQuoteSpaces, no argument. A Q:\qubes-rpc-services override (the private volume,
+        // which GetRpcFile tries first), a redefined service, an argument, or a call made inside the qube does not
+        // match, and is refused like any other. A path that the two builds spell differently fails closed: refused.
+        BOOL waitForSession = FALSE;
+        if (wcscmp(sessionUser, userName) != 0 && !child->IsVchanServer)
         {
+            WCHAR handler[MAX_PATH] = { 0 };
+            const WCHAR *toolsDir = CfgGetToolsDir();
+
+            if (toolsDir && SUCCEEDED(StringCchCopyW(handler, RTL_NUMBER_OF(handler), toolsDir)) &&
+                PathAppendW(handler, L"qubes-rpc-services") && PathAppendW(handler, L"wait-for-logon.exe"))
+            {
+                PathQuoteSpacesW(handler);
+                waitForSession = (wcscmp(commandLine, handler) == 0);
+            }
+        }
+        if (waitForSession)
+        {
+            LogInfo("requested user '%s' is not the account signed in to this qube ('%s'): qubes.WaitForSession's "
+                    "wait-for-logon runs on this service's own SYSTEM token, and it decides, waits and tells dom0",
+                    userName, sessionUser);
+            launchUser = NULL;
+        }
+        else if (wcscmp(sessionUser, userName) != 0)
+        {
+            // THE CALLER'S TEXT: the remedy BEFORE the command line, so a long command line is what the 512-byte buffer
+            // cuts, never the remedy (audit F6). Names and command are converted to UTF-8 explicitly
+            // (ConvertUTF16ToUTF8Static: WideCharToMultiByte CP_UTF8) - %S would convert through the C runtime's
+            // locale - and bounded first: 24 characters of a name (at most 72 bytes), 80 of the command. The fixed
+            // text is 271 bytes, so three 72-byte names end at 487 and the remedy is whole. A name that does not convert
+            // reads '?'. The converter's buffer is one static per process; each result is copied out at once.
+            WCHAR part[81];
+            char user8[73] = "?", session8[73] = "?", command8[241] = "?";
+            char *converted = NULL;
+
+            StringCchCopyNW(part, RTL_NUMBER_OF(part), userName, 24);
+            if (ERROR_SUCCESS == ConvertUTF16ToUTF8Static(part, &converted, NULL))
+                StringCchCopyA(user8, RTL_NUMBER_OF(user8), converted);
+            StringCchCopyNW(part, RTL_NUMBER_OF(part), sessionUser, 24);
+            if (ERROR_SUCCESS == ConvertUTF16ToUTF8Static(part, &converted, NULL))
+                StringCchCopyA(session8, RTL_NUMBER_OF(session8), converted);
+            StringCchCopyNW(part, RTL_NUMBER_OF(part), commandLine, 80);
+            if (ERROR_SUCCESS == ConvertUTF16ToUTF8Static(part, &converted, NULL))
+                StringCchCopyA(command8, RTL_NUMBER_OF(command8), converted);
             StringCchPrintfA(g_FailureText, RTL_NUMBER_OF(g_FailureText),
-                             "qrexec-wrapper: '%S' was not started: it was asked for as '%S', and the account "
-                             "signed in to this qube is '%S'. It is not run as another account. Set the qube's "
-                             "default_user in dom0 to the Windows account: qvm-prefs <qube> default_user %S\r\n",
-                             commandLine, userName, sessionUser, sessionUser);
+                             "qrexec-wrapper: not started: asked for as '%s', and the account signed in to this qube "
+                             "is '%s'. It is not run as another account. If dom0 named it as this qube's default_user, "
+                             "set that to the Windows account (qvm-prefs <qube> default_user %s) and restart the "
+                             "qube.\r\nservice: %s\r\n",
+                             user8, session8, session8, command8);
             LogError("requested user '%s' is not the account signed in to this qube ('%s'): service '%s' is not "
                      "started. Set the qube's default_user in dom0 to the Windows account "
-                     "(qvm-prefs <qube> default_user %s)", userName, sessionUser, commandLine, sessionUser);
+                     "(qvm-prefs <qube> default_user %s); a default_user changed while this qube runs takes effect "
+                     "only after the qube restarts", userName, sessionUser, commandLine, sessionUser);
             // LOUD includes dom0 (ADR-windows decision 0; owner 2026-11-28, N1: «recommendations accepted»): the
             // EXISTING default-user-mismatch notice, through the same route as wait-for-logon's. The route keeps one
             // per boot for that id, so a boot that already gave it answers suppressed:duplicate. Not waited for.
@@ -793,8 +849,12 @@ DWORD StartChild(
             // default_user, which is what the notice says to fix. A call made inside the qube (qrexec-client-vm,
             // where this wrapper is the vchan server) named the account itself; its cause is that caller, not
             // default_user, so it gets the E line and the failure text and no notice.
+            // And only when the refused name IS this qube's default_user (or that cannot be read): dom0's vmupdate
+            // sends a literal 'user' and an explicit -u can name anything, and for those the notice's "set
+            // default_user" would be false. That comparison reads qubesdb, which has no bound, so it is made in the
+            // notice's detached process, never here (NotifyUserMismatch, refusedUser).
             if (!child->IsVchanServer)
-                NotifyUserMismatch(L"qrexec-wrapper", QWT_USER_MISMATCH_ID, QWT_USER_MISMATCH_CODE,
+                NotifyUserMismatch(L"qrexec-wrapper", userName, QWT_USER_MISMATCH_ID, QWT_USER_MISMATCH_CODE,
                                    QWT_USER_MISMATCH_HEADER, QWT_USER_MISMATCH_NEXT, QWT_USER_MISMATCH_CAUSE);
             return ERROR_NO_SUCH_LOGON_SESSION;
         }
