@@ -873,8 +873,9 @@ DWORD StartChild(
         // (qrexec-agent.c InterceptRPCRequest). So the WHOLE command line must equal the installed handler, built the
         // agent's way - the tools directory's qubes-rpc-services (QREXEC_RPC_HANDLER_DIR, qrexec-agent.h:47)
         // \wait-for-logon.exe, PathQuoteSpaces, no argument. A Q:\qubes-rpc-services override (the private volume,
-        // which GetRpcFile tries first), a redefined service, an argument, or a call made inside the qube does not
-        // match, and is refused like any other. A path that the two builds spell differently fails closed: refused.
+        // which GetRpcFile tries first), a redefined service, an argument on the command line, a call made inside the
+        // qube, or a path the two builds spell differently does not match, and then takes the rule every call takes:
+        // a name that is not the signed-in account is refused, and the signed-in account's runs on its own token.
         // WHATEVER NAME dom0 SENT, the signed-in account's included: wait-for-logon also tells dom0 when dom0 names this
         // account and qubesdb /default-user holds another (default-user-changed), and its notice is kept once per boot
         // only by a process that can open the route's per-boot token key (HKLM NotifyErrBoot) and the notice records
@@ -1071,6 +1072,10 @@ DWORD StartChild(
                 commandLine,
                 &child->Process);
         }
+        // The caller gets words, not only the exit code truncated to 8 bits; exec.c has logged the failure itself.
+        if (ERROR_SUCCESS != status)
+            StringCchPrintfA(g_FailureText, RTL_NUMBER_OF(g_FailureText),
+                             "qrexec-wrapper: could not run '%S' (error 0x%x).\r\n", commandLine, status);
     }
 
     if (piped)
