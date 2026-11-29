@@ -875,8 +875,12 @@ DWORD StartChild(
         // \wait-for-logon.exe, PathQuoteSpaces, no argument. A Q:\qubes-rpc-services override (the private volume,
         // which GetRpcFile tries first), a redefined service, an argument, or a call made inside the qube does not
         // match, and is refused like any other. A path that the two builds spell differently fails closed: refused.
+        // WHATEVER NAME dom0 SENT, the signed-in account's included: wait-for-logon also tells dom0 when dom0 names this
+        // account and qubesdb /default-user holds another (default-user-changed), and its notice is kept once per boot
+        // only by a process that can open the route's per-boot token key (HKLM NotifyErrBoot) and the notice records
+        // for writing. The signed-in account's token cannot, and the route then shows its window on every call.
         BOOL waitForSession = FALSE;
-        if (wcscmp(sessionUser, userName) != 0 && !child->IsVchanServer)
+        if (!child->IsVchanServer)
         {
             WCHAR handler[MAX_PATH] = { 0 };
             const WCHAR *toolsDir = CfgGetToolsDir();
@@ -897,9 +901,10 @@ DWORD StartChild(
                              wcscmp(userName, L"user") == 0 && QwIsDownloadPass(commandLine));
         if (waitForSession)
         {
-            LogInfo("requested user '%s' is not the account signed in to this qube ('%s'): qubes.WaitForSession's "
-                    "wait-for-logon runs on this service's own SYSTEM token, and it decides, waits and tells dom0",
-                    userName, sessionUser);
+            if (wcscmp(sessionUser, userName) != 0)
+                LogInfo("requested user '%s' is not the account signed in to this qube ('%s'): qubes.WaitForSession's "
+                        "wait-for-logon runs on this service's own SYSTEM token, and it decides, waits and tells dom0",
+                        userName, sessionUser);
             launchUser = NULL;
         }
         // THE SECOND EXCEPTION: the literal name "user" (owner, 2026-11-28: «ha! so essentially linux templates with

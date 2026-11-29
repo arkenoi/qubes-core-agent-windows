@@ -205,9 +205,9 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
 // (wait-for-logon has no in-flight guard) finds the holder's record and sends nothing, and the route's returns before
 // its marker (its no-token return, the unwritable store, its internal failure before the record) are covered that way,
 // as its other windows are. THE LIMIT of one window per boot: a holder that writes no record lets the next process
-// show its own window - one that cannot write the key (a wait-for-logon that runs on the signed-in account's token,
-// because the caller named that account and qubesdb holds another, starts such a child if that token cannot write HKLM;
-// not measured), or one that dies between its window and its record. A value of another type or data is not a record.
+// show its own window - one whose write fails (its outcome line says so), or one that dies between its window and its
+// record. Both programs write from LocalSystem: the wrapper is LocalSystem, and it runs the installed wait-for-logon on
+// its own token whatever name dom0 sent (qrexec-wrapper.c StartChild). A value of another type or data is not a record.
 #define QWT_TERMINAL_KEY L"SOFTWARE\\Invisible Things Lab\\Qubes Tools\\UserMismatchNotify"
 #define QWT_TERMINAL_MARKER                                                                                           \
     L"if ($s -like 'rejected:*' -or $s -eq 'suppressed:cap' -or $s -eq 'gated' -or $s -eq 'failed:transport' -or $s -eq 'not-sent:unequal' -or $s -eq 'not-sent:no-default-user') { try { " \
@@ -216,7 +216,8 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
     L"if (($s -eq 'gated' -or $s -eq 'failed:transport') -and $bxw.shown) { $vk.SetValue('%s', 1, [Microsoft.Win32.RegistryValueKind]::DWord) } " \
     L"else { $wk = $vk.CreateSubKey('%s', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); " \
     L"if ($s -eq 'not-sent:unequal') { $hx = -join ([char[]]$r | ForEach-Object { ([int]$_).ToString('x4') }); $uk = $wk.CreateSubKey('Unequal', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); $uk.SetValue($hx, 1, [Microsoft.Win32.RegistryValueKind]::DWord); $uk.Close() } " \
-    L"else { $wk.SetValue('%s', 1, [Microsoft.Win32.RegistryValueKind]::DWord) }; $wk.Close() }; $vk.Close(); $hk.Close() } catch { } }; "
+    L"else { $wk.SetValue('%s', 1, [Microsoft.Win32.RegistryValueKind]::DWord) }; $wk.Close() }; $vk.Close(); $hk.Close() } " \
+    L"catch { $g += ' (this outcome could not be recorded for this boot: ' + $_.Exception.GetType().Name + ')' } }; "
 #define QWT_DEFAULT_USER_GATE                                                                                        \
     L"$r = [string]$env:QWT_REFUSED_USER; $null = Get-QwtNotifyQubesDbValue '/name'; "                              \
     L"$st = 'failed'; $fw = 'could not be opened'; $du = $null; $h = [IntPtr]::Zero; "                                 \
@@ -240,7 +241,7 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
 {
     WCHAR binDir[MAX_PATH] = { 0 };
     WCHAR powershell[MAX_PATH] = { 0 };
-    WCHAR commandLine[8192];   // the composed line: 6703 characters with the claim, the gate, the re-read, the
+    WCHAR commandLine[8192];   // the composed line: 6800 characters with the claim, the gate, the re-read, the
                                // shown-window wrapper, the window and the records
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = { 0 };
