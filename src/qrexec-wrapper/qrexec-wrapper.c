@@ -902,6 +902,25 @@ DWORD StartChild(
                              wcscmp(userName, L"user") == 0 && QwIsDownloadPass(commandLine));
         if (waitForSession)
         {
+            // A LAUNCH ON THIS TOKEN KEEPS THE PRECONDITION OF A LAUNCH ON THE SIGNED-IN ACCOUNT'S: the console session
+            // still holds a user token (WTSQueryUserToken, as QwCreateProcessAsSessionUser asks). An account that signed
+            // out after the logon wait above fails the call here, as that launch fails, instead of a handler on this
+            // token waiting for the next sign-in.
+            DWORD consoleSession = WTSGetActiveConsoleSessionId();
+            HANDLE consoleToken = NULL;
+
+            if (consoleSession == 0xFFFFFFFF || !WTSQueryUserToken(consoleSession, &consoleToken))
+            {
+                status = (consoleSession == 0xFFFFFFFF) ? ERROR_NO_SUCH_LOGON_SESSION : GetLastError();
+                StringCchPrintfA(g_FailureText, RTL_NUMBER_OF(g_FailureText),
+                                 "qrexec-wrapper: the console session holds no signed-in user's token now "
+                                 "(error 0x%x), so the service '%S' was not started for '%S'.\r\n",
+                                 status, commandLine, userName);
+                LogError("the console session holds no signed-in user's token now, so service '%s' for '%s' is "
+                         "not started (0x%x)", commandLine, userName, status);
+                return status;
+            }
+            CloseHandle(consoleToken);
             if (wcscmp(sessionUser, userName) != 0)
                 LogInfo("requested user '%s' is not the account signed in to this qube ('%s'): qubes.WaitForSession's "
                         "wait-for-logon runs on this service's own SYSTEM token, and it decides, waits and tells dom0",
