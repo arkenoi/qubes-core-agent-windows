@@ -189,10 +189,10 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
 // gate, so it never ends not-sent:*, and the wrapper's text is 2 bytes longer (its log path ends -*.log), so with a log
 // directory of 96 or 97 characters (measured offline) only its text is over the route's 600 bytes. Those go under the
 // WRITER'S OWN subkey, named by the reporting program, and only that program reads them. THE ROUTE'S OWN MARKER is not
-// one of these records, and no record here can undo it: where the route returned after writing it (gated, the notify
-// file, a missing or failing notifhost), a later call of either program ends in the route as suppressed:duplicate,
-// or in the wrapper at its "dom0 was already told" check, so a window not shown there still ends the other program's
-// notice for the boot.
+// one of these records: where the route returned after writing it (gated, the notify file, a missing or failing
+// notifhost) and its window was shown, a later call of either program ends in the route as suppressed:duplicate, or in
+// the wrapper at its "dom0 was already told" check; where no window was shown, the child removes it
+// (QWT_ROUTE_RECORD_UNDO), so the other program's later call can still show the notice.
 // Each is a REG_DWORD 1 under a VOLATILE key, and the key IS this boot: the kernel drops it at shutdown - the property
 // the route's own per-boot token rests on, NotifyErrBoot being volatile too - and only this child creates it, always
 // volatile. So NO TOKEN: the record is written whether or not anything has minted one yet, and nothing here mints
@@ -218,6 +218,19 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
     L"if ($s -eq 'not-sent:unequal') { $hx = -join ([char[]]$r | ForEach-Object { ([int]$_).ToString('x4') }); $uk = $wk.CreateSubKey('Unequal', [Microsoft.Win32.RegistryKeyPermissionCheck]::ReadWriteSubTree, [Microsoft.Win32.RegistryOptions]::Volatile); $uk.SetValue($hx, 1, [Microsoft.Win32.RegistryValueKind]::DWord); $uk.Close() } " \
     L"else { $wk.SetValue('%s', 1, [Microsoft.Win32.RegistryValueKind]::DWord) }; $wk.Close() }; $vk.Close(); $hk.Close() } " \
     L"catch { $g += ' (this outcome could not be recorded for this boot: ' + $_.Exception.GetType().Name + ')' } }; "
+// THE ROUTE'S MARKER FOR A NOTICE NOBODY RECEIVED: gated or failed:transport after the route wrote its once-per-boot
+// record, and its shower showed nothing - dom0 was not told and the user was not shown it. The child removes that
+// record, still under the claim, when it holds this boot's token as the route left it in this process (read from the
+// route's hook or cache, never minted here), so the other program's later call reaches the route. This program's own
+// record (QWT_TERMINAL_MARKER, written next) still ends its own calls for the boot; the route's per-boot count keeps
+// the attempt, at most one more per program and boot.
+#define QWT_ROUTE_RECORD_UNDO                                                                                         \
+    L"if (($s -eq 'gated' -or $s -eq 'failed:transport') -and -not $bxw.shown) { try { "                              \
+    L"$bt = $QwtNotifyBootStamp; if ($null -eq $bt) { $bt = $QwtNotifyBootCached }; "                                 \
+    L"$rp = Join-Path $QwtNotifyStateDir 'wait-for-logon.%s'; $rb = Get-QwtNotifyKv (Read-QwtNotifySmall $rp) 'boot'; " \
+    L"if ($null -ne $bt -and $null -ne $rb -and (Test-QwtNotifyBootMatch $rb $bt)) { Remove-Item -LiteralPath $rp -Force -ErrorAction Stop; " \
+    L"$g += ' (no window was shown: the route record of this boot is removed, so the other program can still show it)' } } " \
+    L"catch { $g += ' (the route record of this boot could not be removed: ' + $_.Exception.GetType().Name + ')' } }; "
 #define QWT_DEFAULT_USER_GATE                                                                                        \
     L"$r = [string]$env:QWT_REFUSED_USER; $null = Get-QwtNotifyQubesDbValue '/name'; "                              \
     L"$st = 'failed'; $fw = 'could not be opened'; $du = $null; $h = [IntPtr]::Zero; "                                 \
@@ -241,8 +254,8 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
 {
     WCHAR binDir[MAX_PATH] = { 0 };
     WCHAR powershell[MAX_PATH] = { 0 };
-    WCHAR commandLine[8192];   // the composed line: 6800 characters with the claim, the gate, the re-read, the
-                               // shown-window wrapper, the window and the records
+    WCHAR commandLine[8192];   // the composed line: about 7450 characters (computed) with the claim, the gate, the
+                               // re-read, the shown-window wrapper, the window, the route-record undo and the records
     STARTUPINFOW si = { sizeof(si) };
     PROCESS_INFORMATION pi = { 0 };
     // wait-for-logon writes one log a day; qrexec-wrapper writes one per process (qrexec-wrapper-<date>-<time>-<pid>.log).
@@ -380,13 +393,14 @@ void NotifyUserMismatch(const WCHAR *reporter, const WCHAR *refusedUser, const W
         L"else { Show-QwtErrorWindowOnce -Component 'wait-for-logon' -Id '%s' -Header $hd -Text $tx -Why 'the route failed internally' } } } "
         L"} elseif ($hf) { $s = 'failed:helper ' + $hf } elseif ($q) { $s = 'failed:qubesdb' } elseif ($a) { $s = 'not-sent:no-default-user' } else { $s = 'not-sent:unequal' } "
         L"} catch { $s = 'failed: ' + $_.Exception.Message } }; "
+        QWT_ROUTE_RECORD_UNDO
         QWT_TERMINAL_MARKER
         L"} finally { if ($held) { try { $m.ReleaseMutex() } catch { } } }; "
         L"$lv = 'I'; $tail = ''; if ($s -ne 'send' -and $s -ne 'suppressed:duplicate' -and $s -ne 'suppressed:recorded' -and $s -ne 'not-sent:unequal' -and $s -ne 'not-sent:no-default-user') { $lv = 'E'; $tail = ' - dom0 was NOT notified of the user mismatch; the %s log carries it' }; "
         L"try { $null = Write-QwtLogLine $lv ('dom0 notification wait-for-logon.%s from %s: ' + $s + $g + $tail) -Module 'wait-for-logon-notify' } catch { }; "
         L"if ($q) { exit 1 }\"",
         id, reporter, reporter, logTail, refusedUser ? QWT_DEFAULT_USER_GATE : L"", id, reporter, id, header, next, cause,
-        reporter, code, id, id, id, reporter, id, reporter, id, reporter);
+        reporter, code, id, id, id, id, reporter, id, reporter, id, reporter);
     if (FAILED(hr))
     {
         LogError("the notification command line for '%s' does not fit its buffer (0x%x) - dom0 is NOT notified "
