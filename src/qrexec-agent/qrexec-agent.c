@@ -2423,6 +2423,336 @@ static BOOL PipeFailureNoticeSend(IN PIPE_FAILURE_SEND send, IN const PIPE_FAILU
     return TRUE;
 }
 
+// Column B (§6 B, §26.1): the boot's one self-end if Restarted is unset and its write succeeds, with `verdict` (2: the
+// notice was not shown, 1: it may have been, or nothing was sent). Otherwise stay up. TRUE: self-end now.
+static BOOL PipeFailureColumnB(IN DWORD verdict)
+{
+    DWORD restarted = 0;
+    LSTATUS status = HelloKeyGetDword(QREXEC_HELLO_KEY_RESTARTED, &restarted);
+
+    if (status == ERROR_FILE_NOT_FOUND && HelloKeySetDword(QREXEC_HELLO_KEY_RESTARTED, verdict) == ERROR_SUCCESS)
+    {
+        LogError("the trigger pipe is down: the agent ends now so the service manager restarts it (once this boot)");
+        return TRUE;
+    }
+    LogError("the agent stays up with the trigger pipe down: calls from dom0 still work, calls made inside the qube fail; "
+             "restart the qube");
+    return FALSE;
+}
+
+// After a failing notice's call, or with no call (§33): at boot ALWAYS the power-off, the evidence only picking the line;
+// a refused power-off, or mid-session, takes column B. TRUE: self-end now.
+static BOOL PipeFailureAfterFailing(IN BOOL atBoot, IN BOOL notShown, IN DWORD verdict, IN int step, IN DWORD error)
+{
+    WCHAR reason[384];
+
+    if (atBoot)
+    {
+        if (notShown)
+            LogError("the pipe failure could not be shown in dom0; it is recorded here only, and the qube powers off");
+        else
+            LogError("the pipe failure was told to dom0; the qube powers off");
+        StringCchPrintfW(reason, ARRAYSIZE(reason), L"Qubes Windows Tools: the qrexec agent could not open its pipe for programs "
+                         L"inside the qube (step %d, error 0x%08lx); the qube is powered off.", step, error);
+        if (PowerOffQube(reason))
+        {
+            g_PoweringOff = TRUE;
+            return FALSE;
+        }
+        LogError("the power-off was refused: the agent takes the mid-session path");
+    }
+    return PipeFailureColumnB(verdict);
+}
+
+// Whether a waiting notice can be sent again (§26.1): our restart's verdict decides; without one, the mark of the record
+// kind it is (Attempt for the file, AttemptUnkept for the memory-only copy) must be absent, and this process's own
+// write of it must not have failed.
+static BOOL PipeFailureMayResend(IN DWORD restarted, IN BOOL unkept)
+{
+    ULONGLONG value = 0;
+
+    if (restarted != 0)
+        return restarted == 2;
+    return !g_AttemptWriteFailed
+        && HelloKeyGetQword(unkept ? QREXEC_HELLO_KEY_ATTEMPT_UNKEPT : QREXEC_HELLO_KEY_ATTEMPT, &value) == ERROR_FILE_NOT_FOUND;
+}
+
+// The gate at a failing hello or at step 7 (§6 failing table as amended). Fills *tell and returns the send.
+static PIPE_FAILURE_SEND PipeFailureGateFailing(OUT PIPE_FAILURE_TELL *tell)
+{
+    PIPE_FAILURE_RECORD_LINE old;
+    PIPE_FAILURE_LOCK lockState = PipeFailureLockError;
+    HANDLE dir = NULL, lock = NULL;
+    DWORD restarted = PipeFailureRestarted(), told = 0, dirStatus, record = ERROR_GEN_FAILURE;
+    ULONGLONG value = 0;
+    BOOL inHand, ownFile, unkept = FALSE, spent;
+    PIPE_FAILURE_SEND send = PipeFailureSendNone;
+    const char *row;
+
+    ZeroMemory(tell, sizeof(*tell));
+    ZeroMemory(&old, sizeof(old));
+    PipeFailureLineNow(&tell->Line);
+    // The episode is in hand iff this process handled one, or Told or Restarted is set (§25.4). Told is set now, before
+    // the record step.
+    inHand = g_PipeFailureEpisode || restarted != 0 || HelloKeyGetDword(QREXEC_HELLO_KEY_TOLD, &told) == ERROR_SUCCESS;
+    if (g_HelloKey && HelloKeySetDword(QREXEC_HELLO_KEY_TOLD, 1) != ERROR_SUCCESS)
+        LogError("the episode mark could not be set: an agent restarted by something else may tell this failure once more");
+
+    dirStatus = PipeFailureStateDirOpen(&dir);
+    if (dirStatus == ERROR_SUCCESS)
+    {
+        lockState = PipeFailureSenderLock(&lock);
+        if (lockState == PipeFailureLockAcquired)
+            record = PipeFailureRecordRead(&old);
+    }
+    ownFile = lockState == PipeFailureLockAcquired
+        && ((record == ERROR_SUCCESS && 0 == strcmp(old.Name, g_QubeName)) || record == ERROR_INVALID_DATA);
+    if (!ownFile && (dirStatus != ERROR_SUCCESS || record == ERROR_FILE_NOT_FOUND))
+        unkept = PipeFailureUnkeptRead(&old);
+    spent = (HelloKeyGetQword(QREXEC_HELLO_KEY_ACKED, &value) == ERROR_SUCCESS);
+
+    if (inHand)
+    {
+        if (dirStatus == ERROR_SUCCESS && lockState != PipeFailureLockAcquired)
+            row = "f7 (record held)";
+        else if ((ownFile || unkept) && !spent && PipeFailureMayResend(restarted, unkept))
+        {
+            row = "f6";
+            send = unkept ? PipeFailureSendVolatile : PipeFailureSendKept;
+        }
+        else if ((ownFile || unkept) && !spent)
+            row = "f7";
+        else
+            row = "f8";
+    }
+    else if (dirStatus != ERROR_SUCCESS)
+    {
+        row = "f5 (state directory)";
+        send = PipeFailureSendVolatile;
+    }
+    else if (lockState != PipeFailureLockAcquired)
+    {
+        row = "f3";
+        send = PipeFailureSendUnkept;
+    }
+    else if (record == ERROR_ACCESS_DENIED)
+    {
+        LogError("a file that is not ours holds the record's name: this notice is not kept");
+        row = "f4";
+        send = PipeFailureSendVolatile;
+    }
+    else if (record != ERROR_SUCCESS && record != ERROR_FILE_NOT_FOUND && record != ERROR_INVALID_DATA)
+    {
+        row = "f5 (record unreadable)";
+        send = PipeFailureSendVolatile;
+    }
+    else
+    {
+        row = "f1";
+        if (record == ERROR_SUCCESS && !ownFile)
+        {
+            LogInfo("a record of qube '%S' (last %S) is not this qube's: deleted", old.Name, old.Last);
+            (void)PipeFailureDeleteIfOurs(PIPE_FAILURE_RECORD);
+            row = "f2'";
+        }
+        else if (ownFile && !spent)
+        {
+            row = "f2";
+            if (record == ERROR_SUCCESS)
+            {
+                StringCbCopyA(tell->Line.First, sizeof(tell->Line.First), old.First);
+                StringCbCopyA(tell->EarlierWhen, sizeof(tell->EarlierWhen), old.First);
+                tell->Earlier = (old.Boot == tell->Line.Boot) ? 2 : 1;
+            }
+        }
+        else if (ownFile)
+            row = "f2s";
+        if (PipeFailureRecordWrite(&tell->Line) == ERROR_SUCCESS)
+        {
+            send = PipeFailureSendKept;
+            if (spent)
+                (void)HelloKeyDeleteValue(QREXEC_HELLO_KEY_ACKED);
+        }
+        else
+        {
+            row = "f5 (record write)";
+            send = PipeFailureSendVolatile;
+        }
+    }
+    // The agent holds the sender lock for the record step alone: notifhost takes it next (§5, §32).
+    if (lockState == PipeFailureLockAcquired)
+        PipeFailureSenderUnlock(lock);
+    if (dir)
+        CloseHandle(dir);
+    LogInfo("pipe failure (step %d, error 0x%lx): gate row %S", tell->Line.Step, tell->Line.Error, row);
+    return send;
+}
+
+// A trigger pipe failure: start steps 1-6 at the hello, step 7 later. TRUE: self-end now.
+static BOOL PipeFailureFailing(IN BOOL atBoot)
+{
+    PIPE_FAILURE_TELL tell;
+    PIPE_FAILURE_SEND send;
+
+    if (g_PoweringOff)
+        return FALSE;
+    if (g_PipeFailureNotice.Active)
+    {
+        g_PipeFailureHeld = TRUE;
+        LogInfo("pipe failure at step %d held until the notice in flight ends", g_PipeStartStep);
+        return FALSE;
+    }
+    send = PipeFailureGateFailing(&tell);
+    g_PipeFailureEpisode = TRUE;
+    if (send != PipeFailureSendNone && PipeFailureNoticeSend(send, &tell, TRUE, atBoot))
+        return FALSE;
+    // No send (f7, f8), or no sender (§25.5): nothing can have been shown.
+    return PipeFailureAfterFailing(atBoot, TRUE, 1, tell.Line.Step, tell.Line.Error);
+}
+
+// The gate at a healthy hello (§6 healthy table as amended): a waiting record's warning. Never powers off or self-ends.
+static void PipeFailureGateHealthy(void)
+{
+    PIPE_FAILURE_TELL tell;
+    PIPE_FAILURE_RECORD_LINE old;
+    PIPE_FAILURE_LOCK lockState = PipeFailureLockError;
+    HANDLE dir = NULL, lock = NULL;
+    DWORD restarted = PipeFailureRestarted(), dirStatus, record = ERROR_GEN_FAILURE;
+    ULONGLONG value = 0, boot = 0;
+    BOOL ownFile, unkept = FALSE, waiting;
+    PIPE_FAILURE_SEND send = PipeFailureSendNone;
+    const char *row = "h3";
+
+    ZeroMemory(&tell, sizeof(tell));
+    ZeroMemory(&old, sizeof(old));
+    dirStatus = PipeFailureStateDirOpen(&dir);
+    if (dirStatus == ERROR_SUCCESS)
+    {
+        lockState = PipeFailureSenderLock(&lock);
+        if (lockState == PipeFailureLockAcquired)
+            record = PipeFailureRecordRead(&old);
+    }
+    ownFile = lockState == PipeFailureLockAcquired
+        && ((record == ERROR_SUCCESS && 0 == strcmp(old.Name, g_QubeName)) || record == ERROR_INVALID_DATA);
+    if (!ownFile && (dirStatus != ERROR_SUCCESS || record == ERROR_FILE_NOT_FOUND))
+        unkept = PipeFailureUnkeptRead(&old);
+    waiting = (ownFile || unkept) && HelloKeyGetQword(QREXEC_HELLO_KEY_ACKED, &value) != ERROR_SUCCESS;
+    (void)HelloKeyGetQword(QREXEC_HELLO_KEY_BOOT, &boot);
+
+    if (lockState == PipeFailureLockAcquired && record == ERROR_SUCCESS && !ownFile)
+    {
+        LogInfo("a record of qube '%S' (last %S) is not this qube's: deleted", old.Name, old.Last);
+        (void)PipeFailureDeleteIfOurs(PIPE_FAILURE_RECORD);
+        row = "h4";
+    }
+    else if (waiting && !g_HelloKey)
+    {
+        LogError("a pipe failure record waits, and the per-boot key is unusable: its warning waits for a later start");
+        row = "h3 (no per-boot key)";
+    }
+    else if (waiting && !PipeFailureMayResend(restarted, unkept))
+        row = "h0";
+    else if (waiting)
+    {
+        send = unkept ? PipeFailureSendVolatile : PipeFailureSendKept;
+        if (record == ERROR_INVALID_DATA)
+        {
+            row = "h5";
+            tell.Corrupt = TRUE;
+        }
+        else
+        {
+            tell.Line = old;
+            tell.Earlier = (old.Boot == boot) ? 2 : 1;
+            row = (tell.Earlier == 2) ? "h2" : "h1";
+        }
+    }
+    if (lockState == PipeFailureLockAcquired)
+        PipeFailureSenderUnlock(lock);
+    if (dir)
+        CloseHandle(dir);
+    // The episode has ended (§6): Told goes, Restarted stays.
+    if (g_HelloKey)
+        (void)HelloKeyDeleteValue(QREXEC_HELLO_KEY_TOLD);
+    if (send == PipeFailureSendNone)
+    {
+        if (strcmp(row, "h3") != 0)
+            LogInfo("waiting pipe failure record: gate row %S", row);
+        return;
+    }
+    LogInfo("waiting pipe failure record: gate row %S, its warning is sent", row);
+    if (!PipeFailureNoticeSend(send, &tell, FALSE, FALSE))
+        LogError("the waiting record's warning waits for a start with a sender");
+}
+
+// The action, at loop start outside the daemon lock (§7 as amended): once the notice's call has ended, or an at-boot
+// call has passed its bound (§34). TRUE: self-end now.
+static BOOL PipeFailureNoticeAct(void)
+{
+    PIPE_FAILURE_NOTICE_CALL call = g_PipeFailureNotice;
+    ULONGLONG value = 0;
+    BOOL notShown;
+
+    if (!call.Active || g_PoweringOff)
+        return FALSE;
+    if (!call.Ended)
+    {
+        if (!call.AtBoot || GetTickCount64() < call.Deadline)
+            return FALSE;
+        LogError("the pipe-failure notice call has not ended after %lu ms: the agent waits no longer",
+                 (ULONG)QREXEC_POWEROFF_CALL_WAIT_MS);
+    }
+    g_PipeFailureNotice.Active = FALSE;
+
+    // Positive evidence that dom0 showed nothing (§25.2): our own hooks, or the mark we wrote is gone.
+    notShown = call.NotShown
+        || (call.Ended && call.AttemptWritten && HelloKeyGetQword(call.AttemptName, &value) == ERROR_FILE_NOT_FOUND);
+    if (call.NotShown && call.AttemptWritten)
+        HelloKeyReleaseAttempt(call.AttemptName, call.Attempt, call.Volatile ? QREXEC_HELLO_KEY_UNKEPT : NULL);
+
+    // Deleter 3 (§5): dom0 acknowledged it and notifhost's delete of the record failed.
+    if (HelloKeyGetQword(QREXEC_HELLO_KEY_ACKED, &value) == ERROR_SUCCESS && value == call.Attempt)
+    {
+        HANDLE dir = NULL, lock = NULL;
+        DWORD status = PipeFailureStateDirOpen(&dir);
+        if (status == ERROR_SUCCESS && PipeFailureSenderLock(&lock) == PipeFailureLockAcquired)
+        {
+            status = PipeFailureDeleteIfOurs(PIPE_FAILURE_RECORD);
+            PipeFailureSenderUnlock(lock);
+        }
+        else if (status == ERROR_SUCCESS)
+            status = ERROR_LOCK_VIOLATION;
+        if (dir)
+            CloseHandle(dir);
+        if (status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND)
+            (void)HelloKeyDeleteValue(QREXEC_HELLO_KEY_ACKED);
+        else
+            LogError("the acknowledged record could not be deleted (error 0x%lx): it is told once more at a later boot", status);
+    }
+
+    if (call.Failing)
+        return PipeFailureAfterFailing(call.AtBoot, notShown, notShown ? 2 : 1, call.Step, call.Error);
+    LogInfo("the waiting record's warning call ended%S", notShown ? " without being shown" : "");
+    if (g_PipeFailureHeld)
+    {
+        g_PipeFailureHeld = FALSE;
+        return PipeFailureFailing(FALSE);
+    }
+    return FALSE;
+}
+
+// The main wait's timeout: an at-boot notice call in flight shortens it to that call's bound.
+static DWORD PipeFailureWaitTimeout(IN DWORD timeout)
+{
+    ULONGLONG now, left;
+
+    if (!g_PipeFailureNotice.Active || g_PipeFailureNotice.Ended || !g_PipeFailureNotice.AtBoot)
+        return timeout;
+    now = GetTickCount64();
+    left = (g_PipeFailureNotice.Deadline > now) ? g_PipeFailureNotice.Deadline - now : 0;
+    return (timeout == INFINITE || left < timeout) ? (DWORD)left : timeout;
+}
+
 /**
  * @brief Vchan event loop.
  * @param stopEvent When this event is signaled, the function should exit.
@@ -2497,6 +2827,13 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
 
         status = ERROR_SUCCESS;
 
+        // The pipe-failure notice's action, outside the daemon lock, once its call has ended (design §7).
+        if (PipeFailureNoticeAct())
+        {
+            status = QREXEC_SVC_EXIT_PIPE_RECOVERY;
+            break;
+        }
+
         // THE WAIT SET IS CAPPED AT THE API LIMIT. WaitForMultipleObjects fails outright with
         // ERROR_INVALID_PARAMETER when nCount exceeds MAXIMUM_WAIT_OBJECTS (64), and this array is
         // 2 + MAX_FDS = 130 entries: every connection handle was added unconditionally, so from the
@@ -2563,13 +2900,14 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
         LogVerbose("waiting for event");
 
         signaledEvent = WaitForMultipleObjects(waitObjectsIndex, waitObjects, FALSE,
-                                               windowed ? CONN_WAIT_WINDOW_MS : INFINITE) - WAIT_OBJECT_0;
+                                               PipeFailureWaitTimeout(windowed ? CONN_WAIT_WINDOW_MS : INFINITE)) - WAIT_OBJECT_0;
 
         LogVerbose("event %d", signaledEvent);
 
         if (WAIT_TIMEOUT == signaledEvent)
         {
-            // Only reachable in the windowed case: rotate to the next slice of the handle set.
+            // The windowed case: rotate to the next slice of the handle set. Or an at-boot pipe-failure notice's bound:
+            // the action at the loop's top acts on it.
             continue;
         }
 
@@ -2635,6 +2973,8 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
 
                 daemonConnected = TRUE;
                 LeaveCriticalSection(&g_DaemonCriticalSection);
+                // Whether this hello is the boot's first is decided now, before the resume (design §3).
+                g_HelloAtBoot = PipeFailureHelloAtBoot(&g_HelloKey);
 
                 // The trigger pipe opens here and not earlier (AUDIT-qrexec #16, #6): the control channel
                 // is connected and the hello is in its ring, so a request made inside the qube can neither
@@ -2681,6 +3021,19 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
                         LogError("the wait for the trigger pipe failed (wait result 0x%lx, error 0x%lx); advertise-tools is started anyway",
                             pipeWaited, GetLastError());
                 }
+
+                // The pipe failure's gate (design §6): a failing hello tells it and, at boot, powers off when the notice's
+                // call ends; a healthy one sends a waiting record's warning.
+                if (g_PipeStartStep != 0)
+                {
+                    if (PipeFailureFailing(g_HelloAtBoot))
+                    {
+                        status = QREXEC_SVC_EXIT_PIPE_RECOVERY;
+                        break;
+                    }
+                }
+                else
+                    PipeFailureGateHealthy();
 
                 // advertise tools presence to dom0 by writing appropriate entries to qubesdb
                 // it waits for user logon (event-driven, WTSRegisterSessionNotification).
@@ -2741,6 +3094,11 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
                 g_PipeStartError = GetLastError();
             LogError("the trigger pipe's accept loop ended (error 0x%lx): calls made inside the qube fail from now on",
                 g_PipeStartError);
+            if (PipeFailureFailing(FALSE))
+            {
+                status = QREXEC_SVC_EXIT_PIPE_RECOVERY;
+                break;
+            }
             continue;
         }
 
