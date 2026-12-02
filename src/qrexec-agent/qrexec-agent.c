@@ -2278,7 +2278,6 @@ typedef struct _PIPE_FAILURE_TELL
     PIPE_FAILURE_RECORD_LINE Line; // the failure told
     BOOL Corrupt;                  // h5: the waiting record's details are damaged
     int Earlier;                   // 1: an earlier start of this qube; 2: earlier in this boot; 0: none
-    char EarlierWhen[17];
 } PIPE_FAILURE_TELL;
 
 // The retry (§33): a notice the qube stays up after, not shown and not refused by policy, is sent again 1 s later,
@@ -2297,8 +2296,8 @@ typedef struct _PIPE_FAILURE_RETRY
 } PIPE_FAILURE_RETRY;
 static PIPE_FAILURE_RETRY g_PipeFailureRetry;
 
-// What the user reads. PROPOSED wording (scratchpad hf-notice-wording-proposal-1202.md), awaiting the owner. No quotes:
-// it goes inside quoted arguments of notifhost's command line.
+// What the guest log says for each start step (design §5 `step`); dom0's notice carries the error code only (owner
+// 2026-12-02: the shorter wording, the step detail stays in the guest log).
 static const WCHAR *g_PipeStepText[8] = {
     L"its cause was not recorded",
     L"its security descriptor could not be built",
@@ -2310,37 +2309,29 @@ static const WCHAR *g_PipeStepText[8] = {
     L"the thread that serves the pipe stopped",
 };
 
+// What the user reads in dom0 (owner 2026-12-02, the shorter wording). No quotes: it goes inside quoted arguments of
+// notifhost's command line.
 static void PipeFailureNoticeText(IN const PIPE_FAILURE_TELL *tell, IN BOOL failing, IN BOOL atBoot,
                                   OUT WCHAR *summary, IN size_t cchSummary, OUT WCHAR *body, IN size_t cchBody)
 {
-    const WCHAR *step = g_PipeStepText[(tell->Line.Step >= 1 && tell->Line.Step <= 7) ? tell->Line.Step : 0];
-    WCHAR earlier[96] = L"";
-
     if (!failing)
     {
         StringCchPrintfW(summary, cchSummary, L"%S: an earlier qrexec failure in this qube", g_QubeName);
         if (tell->Corrupt)
-            StringCchCopyW(body, cchBody, L"At an earlier start of this qube its qrexec agent could not open its pipe; "
-                                          L"the record's details are damaged.");
+            StringCchCopyW(body, cchBody, L"qrexec agent pipe failure at an earlier start of this qube; its record is damaged.");
         else if (tell->Earlier == 2)
-            StringCchPrintfW(body, cchBody, L"Earlier in this boot, %S, the qrexec agent could not open its pipe for programs "
-                             L"inside the qube: %s (error 0x%08lx). It works again since the agent restarted.",
-                             tell->Line.Last, step, tell->Line.Error);
+            StringCchPrintfW(body, cchBody, L"qrexec agent pipe failure earlier in this boot, %S (error 0x%08lx). It works again "
+                             L"since the agent restarted.", tell->Line.Last, tell->Line.Error);
         else
-            StringCchPrintfW(body, cchBody, L"At an earlier start of this qube, %S, the qrexec agent could not open its pipe "
-                             L"for programs inside the qube: %s (error 0x%08lx).", tell->Line.Last, step, tell->Line.Error);
+            StringCchPrintfW(body, cchBody, L"qrexec agent pipe failure at an earlier start of this qube, %S (error 0x%08lx).",
+                             tell->Line.Last, tell->Line.Error);
         return;
     }
     if (atBoot)
         StringCchPrintfW(summary, cchSummary, L"%S: Qubes Windows Tools could not start - powering off", g_QubeName);
     else
         StringCchPrintfW(summary, cchSummary, L"%S: programs in this qube can no longer call qrexec services", g_QubeName);
-    if (tell->Earlier == 1)
-        StringCchPrintfW(earlier, ARRAYSIZE(earlier), L" This also happened at an earlier start of this qube, %S.", tell->EarlierWhen);
-    else if (tell->Earlier == 2)
-        StringCchPrintfW(earlier, ARRAYSIZE(earlier), L" This also happened earlier in this boot, %S.", tell->EarlierWhen);
-    StringCchPrintfW(body, cchBody, L"The qrexec agent could not open its pipe for programs inside the qube: %s (error 0x%08lx).%s %s",
-                     step, tell->Line.Error, earlier,
+    StringCchPrintfW(body, cchBody, L"qrexec agent pipe failure (error 0x%08lx). %s", tell->Line.Error,
                      atBoot ? L"The qube is powered off. Start it again; if this repeats, reinstall Qubes Windows Tools."
                      : (g_HelloKey && PipeFailureRestarted() == 0) ? L"The agent restarts once to recover."
                      : L"Calls from dom0 still work. Restart the qube.");
@@ -2593,7 +2584,6 @@ static PIPE_FAILURE_SEND PipeFailureGateFailing(OUT PIPE_FAILURE_TELL *tell)
             if (record == ERROR_SUCCESS)
             {
                 StringCbCopyA(tell->Line.First, sizeof(tell->Line.First), old.First);
-                StringCbCopyA(tell->EarlierWhen, sizeof(tell->EarlierWhen), old.First);
                 tell->Earlier = (old.Boot == tell->Line.Boot) ? 2 : 1;
             }
         }
@@ -2616,7 +2606,8 @@ static PIPE_FAILURE_SEND PipeFailureGateFailing(OUT PIPE_FAILURE_TELL *tell)
         PipeFailureSenderUnlock(lock);
     if (dir)
         CloseHandle(dir);
-    LogInfo("pipe failure (step %d, error 0x%lx): gate row %S", tell->Line.Step, tell->Line.Error, row);
+    LogInfo("pipe failure at step %d - %s (error 0x%lx): gate row %S", tell->Line.Step,
+            g_PipeStepText[(tell->Line.Step >= 1 && tell->Line.Step <= 7) ? tell->Line.Step : 0], tell->Line.Error, row);
     return kind;
 }
 
