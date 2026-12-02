@@ -99,7 +99,15 @@ typedef struct _PIPE_FAILURE_NOTICE_CALL
     HANDLE Wrapper;           // the wrapper serving it, once started and tracked; NULL otherwise
     BOOL Ended;               // nothing more can come of it: refused, not started, or its wrapper exited
     BOOL NotShown;            // positive evidence that dom0 did not show it (§4 corrections 6 and 7)
-    ULONGLONG Attempt;        // the attempt id passed to notifhost and written to `Attempt`
+    ULONGLONG Attempt;        // the attempt id passed to notifhost
+    const WCHAR *AttemptName; // the value it was written to: Attempt (kept) or AttemptUnkept (§26.1)
+    BOOL AttemptWritten;      // that write succeeded, so its absence is evidence (§25.2)
+    BOOL Volatile;            // the record went as the memory-only copy Unkept (O1)
+    BOOL Failing;             // a failure's notice (it decides the action); FALSE: a waiting record's warning
+    BOOL AtBoot;              // the failing hello was the boot's first: the call is waited on until Deadline (§34)
+    ULONGLONG Deadline;       // GetTickCount64 bound for an at-boot call
+    int Step;                 // the failure told, for the power-off's reason
+    DWORD Error;
 } PIPE_FAILURE_NOTICE_CALL;
 static PIPE_FAILURE_NOTICE_CALL g_PipeFailureNotice;
 
@@ -2101,6 +2109,318 @@ static DWORD PipeFailureRecordWrite(IN const PIPE_FAILURE_RECORD_LINE *record)
         return status;
     }
     return ERROR_SUCCESS;
+}
+
+static DWORD AgentSendTrigger(IN PSERVICE_REQUEST context, OUT BOOL *taken);
+
+// ---- The pipe-failure gate, notice and action (design5 §6, §7 as amended by §25, §26.1, §28, §32, §33, §34, O1) ----
+
+static HKEY g_HelloKey = NULL;            // K, opened by this process's hello; NULL when it could not be created (§25.1)
+static BOOL g_HelloAtBoot = FALSE;        // this process's hello was the boot's first (§3)
+static BOOL g_PipeFailureEpisode = FALSE; // a failure was already handled in this process: memory, never Told (§25.4)
+static BOOL g_AttemptWriteFailed = FALSE; // this process's Attempt write failed: its notice may have been shown (§26.1 i)
+static BOOL g_PipeFailureHeld = FALSE;    // a failure seen while a notice was in flight; gated when that call ends (§7)
+static BOOL g_PoweringOff = FALSE;        // the power-off is initiated: nothing more is acted on
+static ULONG g_AttemptCounter = 0;
+
+// Each value read or written in K. Without K every call fails with ERROR_INVALID_HANDLE; the callers decide what that
+// means, per the §4 table's "on a read error" column.
+static LSTATUS HelloKeyGetQword(IN const WCHAR *name, OUT ULONGLONG *value)
+{
+    DWORD type = 0, size = sizeof(*value);
+    LSTATUS status;
+
+    *value = 0;
+    if (!g_HelloKey)
+        return ERROR_INVALID_HANDLE;
+    status = RegQueryValueExW(g_HelloKey, name, NULL, &type, (BYTE *)value, &size);
+    if (status == ERROR_SUCCESS && (type != REG_QWORD || size != sizeof(*value)))
+        status = ERROR_INVALID_DATA;
+    return status;
+}
+
+static LSTATUS HelloKeyGetDword(IN const WCHAR *name, OUT DWORD *value)
+{
+    DWORD type = 0, size = sizeof(*value);
+    LSTATUS status;
+
+    *value = 0;
+    if (!g_HelloKey)
+        return ERROR_INVALID_HANDLE;
+    status = RegQueryValueExW(g_HelloKey, name, NULL, &type, (BYTE *)value, &size);
+    if (status == ERROR_SUCCESS && (type != REG_DWORD || size != sizeof(*value)))
+        status = ERROR_INVALID_DATA;
+    return status;
+}
+
+static LSTATUS HelloKeySetQword(IN const WCHAR *name, IN ULONGLONG value)
+{
+    LSTATUS status = g_HelloKey ? RegSetValueExW(g_HelloKey, name, 0, REG_QWORD, (const BYTE *)&value, sizeof(value))
+                                : ERROR_INVALID_HANDLE;
+    if (status != ERROR_SUCCESS)
+        LogError("per-boot key: %s not written (error 0x%lx)", name, status);
+    return status;
+}
+
+static LSTATUS HelloKeySetDword(IN const WCHAR *name, IN DWORD value)
+{
+    LSTATUS status = g_HelloKey ? RegSetValueExW(g_HelloKey, name, 0, REG_DWORD, (const BYTE *)&value, sizeof(value))
+                                : ERROR_INVALID_HANDLE;
+    if (status != ERROR_SUCCESS)
+        LogError("per-boot key: %s not written (error 0x%lx)", name, status);
+    return status;
+}
+
+// The record line (ASCII by its shape) as REG_SZ.
+static LSTATUS HelloKeySetLine(IN const WCHAR *name, IN const char *line)
+{
+    WCHAR wide[PIPE_FAILURE_RECORD_SIZE + 1];
+    LSTATUS status;
+    size_t i;
+
+    for (i = 0; i < PIPE_FAILURE_RECORD_SIZE && line[i]; i++)
+        wide[i] = (WCHAR)(unsigned char)line[i];
+    wide[i] = L'\0';
+    status = g_HelloKey ? RegSetValueExW(g_HelloKey, name, 0, REG_SZ, (const BYTE *)wide, (DWORD)((i + 1) * sizeof(WCHAR)))
+                        : ERROR_INVALID_HANDLE;
+    if (status != ERROR_SUCCESS)
+        LogError("per-boot key: %s not written (error 0x%lx): this notice is not kept anywhere", name, status);
+    return status;
+}
+
+// An absent value counts as deleted.
+static LSTATUS HelloKeyDeleteValue(IN const WCHAR *name)
+{
+    LSTATUS status = g_HelloKey ? RegDeleteValueW(g_HelloKey, name) : ERROR_INVALID_HANDLE;
+    if (status == ERROR_FILE_NOT_FOUND)
+        status = ERROR_SUCCESS;
+    if (status != ERROR_SUCCESS)
+        LogError("per-boot key: %s not deleted (error 0x%lx)", name, status);
+    return status;
+}
+
+// Compare-and-delete (§4): the attempt value goes only while it still holds this attempt; `drop` goes with it.
+static void HelloKeyReleaseAttempt(IN const WCHAR *name, IN ULONGLONG attempt, IN const WCHAR *drop OPTIONAL)
+{
+    ULONGLONG value = 0;
+
+    if (HelloKeyGetQword(name, &value) != ERROR_SUCCESS || value != attempt)
+        return;
+    if (drop)
+        (void)HelloKeyDeleteValue(drop);
+    (void)HelloKeyDeleteValue(name);
+}
+
+// Restarted (§26.1): 0 unset, 2 the previous life's notice was not shown, 1 it may have been, or nothing was sent.
+// Without K there is no restart (0). A read error is "used" (G4), and 1 for a send: no copy that could double.
+static DWORD PipeFailureRestarted(void)
+{
+    DWORD value = 0;
+    LSTATUS status;
+
+    if (!g_HelloKey)
+        return 0;
+    status = HelloKeyGetDword(QREXEC_HELLO_KEY_RESTARTED, &value);
+    if (status == ERROR_FILE_NOT_FOUND)
+        return 0;
+    if (status != ERROR_SUCCESS)
+    {
+        LogError("per-boot key: Restarted unreadable (error 0x%lx): read as used", status);
+        return 1;
+    }
+    return (value == 2) ? 2 : 1;
+}
+
+// The memory-only copy (O1), an own, unheld record for the rest of the boot. FALSE: none, or unreadable.
+static BOOL PipeFailureUnkeptRead(OUT PIPE_FAILURE_RECORD_LINE *record)
+{
+    WCHAR wide[PIPE_FAILURE_RECORD_SIZE + 1];
+    char text[PIPE_FAILURE_RECORD_SIZE + 1];
+    DWORD type = 0, size = sizeof(wide), i;
+
+    if (!g_HelloKey || RegQueryValueExW(g_HelloKey, QREXEC_HELLO_KEY_UNKEPT, NULL, &type, (BYTE *)wide, &size) != ERROR_SUCCESS
+        || type != REG_SZ || size != (PIPE_FAILURE_RECORD_SIZE + 1) * sizeof(WCHAR))
+        return FALSE;
+    for (i = 0; i < PIPE_FAILURE_RECORD_SIZE; i++)
+        text[i] = (wide[i] < 0x80) ? (char)wide[i] : '?';
+    text[PIPE_FAILURE_RECORD_SIZE] = '\0';
+    return PipeFailureRecordParse(text, PIPE_FAILURE_RECORD_SIZE, record);
+}
+
+// The line for the failure happening now (g_PipeStartStep, g_PipeStartError).
+static void PipeFailureLineNow(OUT PIPE_FAILURE_RECORD_LINE *line)
+{
+    SYSTEMTIME now;
+
+    ZeroMemory(line, sizeof(*line));
+    StringCbCopyA(line->Name, sizeof(line->Name), g_QubeName);
+    (void)HelloKeyGetQword(QREXEC_HELLO_KEY_BOOT, &line->Boot);
+    GetLocalTime(&now);
+    StringCbPrintfA(line->First, sizeof(line->First), "%04u-%02u-%02u %02u:%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute);
+    StringCbCopyA(line->Last, sizeof(line->Last), line->First);
+    line->Step = (g_PipeStartStep >= 1 && g_PipeStartStep <= 7) ? g_PipeStartStep : 6;
+    line->Error = g_PipeStartError;
+}
+
+typedef enum _PIPE_FAILURE_SEND
+{
+    PipeFailureSendNone,
+    PipeFailureSendKept,     // --ack-deletes: the record is deleted on dom0's ack; marked by Attempt
+    PipeFailureSendUnkept,   // no record (f3); marked by AttemptUnkept
+    PipeFailureSendVolatile, // the memory-only copy Unkept, deleted on dom0's ack; marked by AttemptUnkept
+} PIPE_FAILURE_SEND;
+
+typedef struct _PIPE_FAILURE_TELL
+{
+    PIPE_FAILURE_RECORD_LINE Line; // the failure told
+    BOOL Corrupt;                  // h5: the waiting record's details are damaged
+    int Earlier;                   // 1: an earlier start of this qube; 2: earlier in this boot; 0: none
+    char EarlierWhen[17];
+} PIPE_FAILURE_TELL;
+
+// What the user reads. PROPOSED wording (scratchpad hf-notice-wording-proposal-1202.md), awaiting the owner. No quotes:
+// it goes inside quoted arguments of notifhost's command line.
+static const WCHAR *g_PipeStepText[8] = {
+    L"its cause was not recorded",
+    L"its security descriptor could not be built",
+    L"its security descriptor came back empty",
+    L"the event that marks the pipe open could not be created",
+    L"the thread that serves the pipe could not be created",
+    L"the thread that serves the pipe could not be started",
+    L"the pipe could not be created, or its name is held by another owner",
+    L"the thread that serves the pipe stopped",
+};
+
+static void PipeFailureNoticeText(IN const PIPE_FAILURE_TELL *tell, IN BOOL failing, IN BOOL atBoot,
+                                  OUT WCHAR *summary, IN size_t cchSummary, OUT WCHAR *body, IN size_t cchBody)
+{
+    const WCHAR *step = g_PipeStepText[(tell->Line.Step >= 1 && tell->Line.Step <= 7) ? tell->Line.Step : 0];
+    WCHAR earlier[96] = L"";
+
+    if (!failing)
+    {
+        StringCchPrintfW(summary, cchSummary, L"%S: an earlier qrexec failure in this qube", g_QubeName);
+        if (tell->Corrupt)
+            StringCchCopyW(body, cchBody, L"At an earlier start of this qube its qrexec agent could not open its pipe; "
+                                          L"the record's details are damaged.");
+        else if (tell->Earlier == 2)
+            StringCchPrintfW(body, cchBody, L"Earlier in this boot, %S, the qrexec agent could not open its pipe for programs "
+                             L"inside the qube: %s (error 0x%08lx). It works again since the agent restarted.",
+                             tell->Line.Last, step, tell->Line.Error);
+        else
+            StringCchPrintfW(body, cchBody, L"At an earlier start of this qube, %S, the qrexec agent could not open its pipe "
+                             L"for programs inside the qube: %s (error 0x%08lx).", tell->Line.Last, step, tell->Line.Error);
+        return;
+    }
+    if (atBoot)
+        StringCchPrintfW(summary, cchSummary, L"%S: Qubes Windows Tools could not start - powering off", g_QubeName);
+    else
+        StringCchPrintfW(summary, cchSummary, L"%S: programs in this qube can no longer call qrexec services", g_QubeName);
+    if (tell->Earlier == 1)
+        StringCchPrintfW(earlier, ARRAYSIZE(earlier), L" This also happened at an earlier start of this qube, %S.", tell->EarlierWhen);
+    else if (tell->Earlier == 2)
+        StringCchPrintfW(earlier, ARRAYSIZE(earlier), L" This also happened earlier in this boot, %S.", tell->EarlierWhen);
+    StringCchPrintfW(body, cchBody, L"The qrexec agent could not open its pipe for programs inside the qube: %s (error 0x%08lx).%s %s",
+                     step, tell->Line.Error, earlier,
+                     atBoot ? L"The qube is powered off. Start it again; if this repeats, reinstall Qubes Windows Tools."
+                     : (g_HelloKey && PipeFailureRestarted() == 0) ? L"The agent restarts once to recover."
+                     : L"Calls from dom0 still work. Restart the qube.");
+}
+
+// The notice, through this agent's own trigger (the pipe that failed is the one qrexec-client-vm needs): qubes.Notifications
+// at @default, run as SYSTEM by notifhost --stdio. FALSE: no sender (notifhost.exe absent, or the command line does not
+// fit, §25.5) and nothing was triggered. TRUE: a call exists; the action acts when it ends.
+static BOOL PipeFailureNoticeSend(IN PIPE_FAILURE_SEND send, IN const PIPE_FAILURE_TELL *tell, IN BOOL failing, IN BOOL atBoot)
+{
+    WCHAR dir[MAX_PATH], notifhost[MAX_PATH], summary[256], body[1024];
+    const size_t cchCmd = 4096;
+    WCHAR *cmd = NULL;
+    const WCHAR *ack = (send == PipeFailureSendKept) ? L" --ack-deletes \"" PIPE_FAILURE_RECORD L"\""
+                     : (send == PipeFailureSendVolatile) ? L" --ack-deletes-volatile" : L"";
+    const WCHAR *attemptName = (send == PipeFailureSendKept) ? QREXEC_HELLO_KEY_ATTEMPT : QREXEC_HELLO_KEY_ATTEMPT_UNKEPT;
+    ULONGLONG boot = 0, attempt;
+    PSERVICE_REQUEST request = NULL;
+    BOOL taken = FALSE;
+    DWORD status;
+
+    if (!GetModuleFileNameW(NULL, dir, ARRAYSIZE(dir)) || FAILED(PathCchRemoveFileSpec(dir, ARRAYSIZE(dir)))
+        || FAILED(StringCchPrintfW(notifhost, ARRAYSIZE(notifhost), L"%s\\notifhost.exe", dir)))
+    {
+        LogError("no sender: the agent's own directory could not be read (error 0x%lx)", GetLastError());
+        return FALSE;
+    }
+    if (GetFileAttributesW(notifhost) == INVALID_FILE_ATTRIBUTES)
+    {
+        LogError("no sender: notifhost.exe is not beside the agent (%s, error 0x%lx) - broken install", notifhost, GetLastError());
+        return FALSE;
+    }
+    PipeFailureNoticeText(tell, failing, atBoot, summary, ARRAYSIZE(summary), body, ARRAYSIZE(body));
+    (void)HelloKeyGetQword(QREXEC_HELLO_KEY_BOOT, &boot);
+    attempt = boot ^ (ULONGLONG)++g_AttemptCounter;
+
+    cmd = malloc(cchCmd * sizeof(WCHAR));
+    if (!cmd || FAILED(StringCchPrintfW(cmd, cchCmd, L"\"%s\" --stdio --severity %s%s --attempt %016I64x --notify \"%s\" \"%s\"",
+                                        notifhost, failing ? L"error" : L"warning", ack, attempt, summary, body)))
+    {
+        LogError("no sender: the notice's command line could not be built");
+        free(cmd);
+        return FALSE;
+    }
+
+    // The marks go BEFORE the trigger (§4, §26.1, O1). A failed write sends anyway (§25.3).
+    if (send == PipeFailureSendVolatile)
+    {
+        char line[PIPE_FAILURE_RECORD_SIZE + 1];
+        PipeFailureRecordFormat(line, sizeof(line), &tell->Line);
+        (void)HelloKeySetLine(QREXEC_HELLO_KEY_UNKEPT, line);
+    }
+    ZeroMemory(&g_PipeFailureNotice, sizeof(g_PipeFailureNotice));
+    g_PipeFailureNotice.AttemptWritten = (HelloKeySetQword(attemptName, attempt) == ERROR_SUCCESS);
+    if (!g_PipeFailureNotice.AttemptWritten)
+    {
+        LogError("the attempt mark could not be written: this notice may be told once more at this boot's restart");
+        g_AttemptWriteFailed = TRUE;
+    }
+    g_PipeFailureNotice.Active = TRUE;
+    g_PipeFailureNotice.Attempt = attempt;
+    g_PipeFailureNotice.AttemptName = attemptName;
+    g_PipeFailureNotice.Volatile = (send == PipeFailureSendVolatile);
+    g_PipeFailureNotice.Failing = failing;
+    g_PipeFailureNotice.AtBoot = atBoot;
+    g_PipeFailureNotice.Deadline = GetTickCount64() + QREXEC_POWEROFF_CALL_WAIT_MS;
+    g_PipeFailureNotice.Step = tell->Line.Step;
+    g_PipeFailureNotice.Error = tell->Line.Error;
+
+    request = calloc(1, sizeof(*request));
+    if (request)
+    {
+        request->ServiceName = _strdup("qubes.Notifications");
+        request->UserName = _wcsdup(L"SYSTEM");
+        request->CommandLine = cmd;
+        cmd = NULL;
+        request->CallerIsLocalSystem = TRUE;
+        StringCbCopyA(request->TargetDomain, sizeof(request->TargetDomain), "@default");
+        StringCbPrintfA(request->RequestId.ident, sizeof(request->RequestId.ident), "%lu", (ULONG)InterlockedIncrement(&g_RequestId));
+        StringCbCopyA(g_PipeFailureNotice.RequestId, sizeof(g_PipeFailureNotice.RequestId), request->RequestId.ident);
+    }
+    status = (request && request->ServiceName && request->UserName) ? AgentSendTrigger(request, &taken) : ERROR_OUTOFMEMORY;
+    if (status != ERROR_SUCCESS)
+    {
+        // Nothing reached dom0: not shown (§25.2, the trigger send failed).
+        LogError("the pipe-failure notice was not sent (error 0x%lx)", status);
+        g_PipeFailureNotice.Ended = g_PipeFailureNotice.NotShown = TRUE;
+        if (request && !taken)
+        {
+            free(request->ServiceName);
+            free(request->UserName);
+            free(request->CommandLine);
+            free(request);
+        }
+        free(cmd);
+        return TRUE;
+    }
+    LogInfo("pipe-failure notice sent to dom0 (request %S, attempt %016I64x): %s", g_PipeFailureNotice.RequestId, attempt, summary);
+    return TRUE;
 }
 
 /**

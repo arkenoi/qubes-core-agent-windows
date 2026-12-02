@@ -55,6 +55,10 @@
 // (docs/ADR-logging.md, 2026-12-02 item 6). Never unbounded (owner 2026-12-02).
 #define QREXEC_POWEROFF_CONSOLE_WAIT_MS 10000
 
+// The longest the at-boot power-off waits for its notice call to end (design §34). A choice, not a measurement:
+// notifhost's own bounds add up to about 88 s from dom0's data-client connect, and this leaves room for the connect.
+#define QREXEC_POWEROFF_CALL_WAIT_MS 120000
+
 // THE PER-BOOT KEY K (design §4). Volatile: Windows discards it at shutdown and never writes it to disk. Under
 // HKLM, KEY_WOW64_64KEY, written by LocalSystem only. The agent creates it at its hello; the installer creates it at
 // every stage entry, so a hello during an install is not the boot's first. notifhost reads and deletes values in it:
@@ -62,9 +66,11 @@
 #define QREXEC_HELLO_BOOT_KEY      L"SOFTWARE\\Invisible Things Lab\\Qubes Tools\\QrexecHelloThisBoot"
 #define QREXEC_HELLO_KEY_BOOT      L"Boot"      // QWORD: this boot's mark, written by K's creator
 #define QREXEC_HELLO_KEY_TOLD      L"Told"      // DWORD: the failure going on now has been taken in hand
-#define QREXEC_HELLO_KEY_RESTARTED L"Restarted" // DWORD: the boot's one recovery restart is used; never deleted
+#define QREXEC_HELLO_KEY_RESTARTED L"Restarted" // DWORD: the boot's one restart is used; 2 = its notice was not shown, 1 = may have been (§26.1)
 #define QREXEC_HELLO_KEY_ATTEMPT   L"Attempt"   // QWORD: this attempt's notice may have been shown in this boot
 #define QREXEC_HELLO_KEY_ACKED     L"Acked"     // QWORD: the record of this attempt was acknowledged in this boot
+#define QREXEC_HELLO_KEY_ATTEMPT_UNKEPT L"AttemptUnkept" // QWORD: an unkept send's attempt, only for its power-off evidence
+#define QREXEC_HELLO_KEY_UNKEPT    L"Unkept"    // REG_SZ: the record line when no record can be kept; deleted on dom0's ack
 // Non-volatile, under REG_CONFIG_KEY: set by the installer while a stage resumes after a reboot (O5). The hello that
 // finds it is not at boot, and deletes it.
 #define QREXEC_INSTALL_RESUME_VALUE L"QrexecInstallResume"
