@@ -46,6 +46,40 @@
 #define QREXEC_RPC_DEFINITION_DIR  L"qubes-rpc"
 #define QREXEC_RPC_HANDLER_DIR     L"qubes-rpc-services"
 
+// The service's own exit code for its one self-end per boot after the trigger pipe failed mid-session:
+// the SCM restarts it and writes a 7024 carrying this code (windows-utils SvcSetState reports the
+// customer range as service-specific). It belongs to the family of the GUI watchdog's QGA_SVC_EXIT_*.
+#define QREXEC_SVC_EXIT_PIPE_RECOVERY 0x20514720UL
+
+// The longest the at-boot power-off waits for the PV console to take the ERROR lines that say why
+// (docs/ADR-logging.md, 2026-12-02 item 6). Never unbounded (owner 2026-12-02).
+#define QREXEC_POWEROFF_CONSOLE_WAIT_MS 10000
+
+// THE PER-BOOT KEY K (design §4). Volatile: Windows discards it at shutdown and never writes it to disk. Under
+// HKLM, KEY_WOW64_64KEY, written by LocalSystem only. The agent creates it at its hello; the installer creates it at
+// every stage entry, so a hello during an install is not the boot's first. notifhost reads and deletes values in it:
+// these names are a contract shared with notifhost.cpp and the installer.
+#define QREXEC_HELLO_BOOT_KEY      L"SOFTWARE\\Invisible Things Lab\\Qubes Tools\\QrexecHelloThisBoot"
+#define QREXEC_HELLO_KEY_BOOT      L"Boot"      // QWORD: this boot's mark, written by K's creator
+#define QREXEC_HELLO_KEY_TOLD      L"Told"      // DWORD: the failure going on now has been taken in hand
+#define QREXEC_HELLO_KEY_RESTARTED L"Restarted" // DWORD: the boot's one recovery restart is used; never deleted
+#define QREXEC_HELLO_KEY_ATTEMPT   L"Attempt"   // QWORD: this attempt's notice may have been shown in this boot
+#define QREXEC_HELLO_KEY_ACKED     L"Acked"     // QWORD: the record of this attempt was acknowledged in this boot
+// Non-volatile, under REG_CONFIG_KEY: set by the installer while a stage resumes after a reboot (O5). The hello that
+// finds it is not at boot, and deletes it.
+#define QREXEC_INSTALL_RESUME_VALUE L"QrexecInstallResume"
+
+// THE RECORD (design §5, §29): one fixed-length line telling a later boot about a pipe failure whose notice was not
+// acknowledged. Its directory is created by the agent, owned by LocalSystem with a protected DACL, directly under the
+// private volume's root; anything there that is not a SYSTEM-owned directory is foreign and never used. Every write
+// goes through the temp file and a replacing move. Shared with notifhost.cpp, which deletes the record on dom0's ack.
+#define PIPE_FAILURE_STATE_DIR   L"Q:\\Qubes State"
+#define PIPE_FAILURE_RECORD      L"Q:\\Qubes State\\qrexec-pipe-failure.txt"
+#define PIPE_FAILURE_RECORD_TMP  L"Q:\\Qubes State\\qrexec-pipe-failure.tmp"
+#define PIPE_FAILURE_RECORD_SDDL L"O:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)"
+// QWTPIPEFAIL2 name=<31> boot=<16 hex> first=<YYYY-MM-DD HH:MM> last=<YYYY-MM-DD HH:MM> step=<1 digit> error=<8 hex>\r\n
+#define PIPE_FAILURE_RECORD_SIZE 140
+
 // received from qrexec-client-vm
 typedef struct _SERVICE_REQUEST
 {

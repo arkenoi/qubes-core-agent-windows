@@ -21,6 +21,7 @@
 
 #include <windows.h>
 #include <stdlib.h>
+#include <ctype.h>
 #include <lmcons.h>
 #include <shlwapi.h>
 #include <assert.h>
@@ -86,6 +87,33 @@ LIST_ENTRY g_RequestList; // pending service requests (local)
 // Pipe threads run concurrently (one per qrexec-client-vm connection): ids come from InterlockedIncrement, so two
 // simultaneous requests can never share one (replies are matched by id).
 volatile LONG g_RequestId = 0;
+
+// The one pipe-failure notice call in flight (design §7: one notice at a time). Read and written on the main thread
+// only: the hooks in HandleServiceConnect, HandleServiceRefused (under g_DaemonCriticalSection) and release_connection
+// only record here - no registry or file call; the action that reads it runs at loop start, outside that lock. The call is matched by request id until its wrapper starts, then by the wrapper's process
+// handle, which is not reissued while it is open and is closed only after release_connection's compare.
+typedef struct _PIPE_FAILURE_NOTICE_CALL
+{
+    BOOL Active;              // a call was triggered and has not been acted on
+    char RequestId[sizeof(((struct service_params *)0)->ident)];
+    HANDLE Wrapper;           // the wrapper serving it, once started and tracked; NULL otherwise
+    BOOL Ended;               // nothing more can come of it: refused, not started, or its wrapper exited
+    BOOL NotShown;            // positive evidence that dom0 did not show it (§4 corrections 6 and 7)
+    ULONGLONG Attempt;        // the attempt id passed to notifhost and written to `Attempt`
+} PIPE_FAILURE_NOTICE_CALL;
+static PIPE_FAILURE_NOTICE_CALL g_PipeFailureNotice;
+
+// The step at which this start failed to open the trigger pipe, and its error (design §5 `step`): 1 descriptor,
+// 2 descriptor empty (H5), 3 listening event, 4 accept thread, 5 resume, 6 the accept loop ended before the pipe
+// existed, 7 it ended after. 0: no failure. The start steps store it and go on; the hello branch handles it.
+static int g_PipeStartStep = 0;
+static DWORD g_PipeStartError = ERROR_SUCCESS;
+
+static BOOL PipeFailureNoticeIs(IN const char *requestId)
+{
+    return g_PipeFailureNotice.Active && !g_PipeFailureNotice.Ended
+        && 0 == strcmp(g_PipeFailureNotice.RequestId, requestId);
+}
 
 #ifdef _DEBUG
 void DumpRequestList(void)
@@ -157,7 +185,27 @@ struct QDB_OPEN_CALL
     HANDLE stopEvent;       // the service stop event, so a shutdown is never held up
     ULONGLONG deadline;     // GetTickCount64() past which this thread gives up by itself
     qdb_handle_t handle;    // written by the thread, read by the waiter after the thread signals
+    char name[32];          // this qube's /name, validated; written by the thread with the handle
 };
+
+// This qube's name, read from qubesdb /name at the start (design §24): 1-31 of [A-Za-z0-9_.-]. Never empty after
+// WaitForQdb succeeded - a failed, blocked or invalid read ends the agent before its hello.
+static char g_QubeName[32];
+
+// A qube name: 1-31 bytes of [A-Za-z0-9_.-].
+static BOOL PipeFailureNameValid(IN const char *name, IN size_t length)
+{
+    size_t i;
+
+    if (length < 1 || length > 31)
+        return FALSE;
+    for (i = 0; i < length; i++)
+    {
+        if (!isalnum((unsigned char)name[i]) && name[i] != '_' && name[i] != '.' && name[i] != '-')
+            return FALSE;
+    }
+    return TRUE;
+}
 
 static DWORD WINAPI QdbOpenThread(PVOID param)
 {
@@ -169,6 +217,20 @@ static DWORD WINAPI QdbOpenThread(PVOID param)
 
         if (qdb != NULL)
         {
+            // The name on the same thread and under the same deadline as the open (design §24): a daemon that falls
+            // silent here expires WaitForQdb's wait like a stuck open. Absent or not a qube name: fatal, no default.
+            char *name = qdb_read(qdb, "/name", NULL);
+            size_t length = name ? strlen(name) : 0;
+            BOOL valid = name && PipeFailureNameValid(name, length);
+
+            if (valid)
+                CopyMemory(call->name, name, length + 1);
+            free(name);
+            if (!valid)
+            {
+                qdb_close(qdb);
+                return ERROR_NOT_FOUND;
+            }
             call->handle = qdb;
             return ERROR_SUCCESS;
         }
@@ -244,6 +306,7 @@ static DWORD WaitForQdb(HANDLE stopEvent)
     call->stopEvent = stopEvent;
     call->deadline = start + QDB_WAIT_TIMEOUT_MS - grace;
     call->handle = NULL;
+    call->name[0] = 0;
 
     thread = CreateThread(NULL, 0, QdbOpenThread, call, 0, NULL);
     if (!thread)
@@ -269,19 +332,26 @@ static DWORD WaitForQdb(HANDLE stopEvent)
         if (!GetExitCodeThread(thread, &threadStatus))
             threadStatus = ERROR_TIMEOUT;
         qdb = call->handle;
+        if (qdb != NULL)
+            CopyMemory(g_QubeName, call->name, sizeof(g_QubeName));
         CloseHandle(thread);
         free(call);
 
         if (qdb != NULL)
         {
             qdb_close(qdb);
-            LogDebug("qdb is running after %I64u ms", GetTickCount64() - start);
+            LogDebug("qdb is running after %I64u ms, this qube is '%S'", GetTickCount64() - start, g_QubeName);
             return ERROR_SUCCESS;
         }
         if (threadStatus == ERROR_CANCELLED)
         {
             LogDebug("stop requested while waiting for qdb");
             return ERROR_CANCELLED;
+        }
+        if (threadStatus == ERROR_NOT_FOUND)
+        {
+            LogError("qubesdb answered, but this qube's /name is absent or not a qube name: the agent cannot start");
+            return ERROR_NOT_FOUND;
         }
         LogError("timed out after %u ms: connect to qdb server", QDB_WAIT_TIMEOUT_MS);
         return ERROR_TIMEOUT;
@@ -591,6 +661,12 @@ static void release_connection(int id)
         // FIXME: error
     }
 
+    // Compared before the close: from the close on, the value can be reissued.
+    if (g_PipeFailureNotice.Wrapper != NULL && handle == g_PipeFailureNotice.Wrapper)
+    {
+        g_PipeFailureNotice.Wrapper = NULL;
+        g_PipeFailureNotice.Ended = TRUE;
+    }
     CloseHandle(handle);
     connection_info[id].handle = NULL;
     // The wrapper has exited, so nothing can duplicate its caller's token any more.
@@ -1159,8 +1235,10 @@ static DWORD CallerTokenArgument(IN HANDLE token, IN PCWSTR requested, OUT PWSTR
  *                    connection slot until the wrapper exits, or closed here when no wrapper was started.
  * @return Error code.
  */
+// *wrapperOut (optional) receives the wrapper's process handle when it was started AND registered; it is
+// the handle release_connection closes, so it identifies this call's end. NULL on every failure.
 static DWORD StartChild(int domain, int port, PWSTR userName, PWSTR commandLine, BOOL isServer, BOOL piped, BOOL interactive,
-                        HANDLE callerToken)
+                        HANDLE callerToken, OUT HANDLE *wrapperOut OPTIONAL)
 {
     PWSTR command = malloc(MAX_PATH_LONG * sizeof(WCHAR));
     PCWSTR childUser;
@@ -1168,6 +1246,9 @@ static DWORD StartChild(int domain, int port, PWSTR userName, PWSTR commandLine,
     int flags = 0;
     HANDLE wrapper;
     DWORD status;
+
+    if (wrapperOut)
+        *wrapperOut = NULL;
     /*
     * @param argv Expected arguments are: <domain> <port> <user_name> <flags> <command_line>
     *             domain:       remote domain for data vchan
@@ -1251,6 +1332,8 @@ static DWORD StartChild(int domain, int port, PWSTR userName, PWSTR commandLine,
             LogInfo("QREXECCALL wrapper pid %lu", GetProcessId(wrapper));
         // Propagate: a connection we cannot track is a failed exec, not a silent success.
         status = register_vchan_connection(wrapper, domain, port, callerToken);
+        if (status == ERROR_SUCCESS && wrapperOut)
+            *wrapperOut = wrapper;
     }
     else if (callerToken)
     {
@@ -1340,15 +1423,31 @@ DWORD HandleServiceConnect(IN const struct msg_header* header)
     // A LocalSystem caller's name chooses the account as before; any other caller's program runs on its own token,
     // which StartChild owns from here (fix A, ADR-qrexec 7.2). A request with neither never reaches here
     // (PipeClientThread refuses it); were one to, its name must not choose an account.
+    BOOL notice = PipeFailureNoticeIs(context->RequestId.ident);
     if (!context->CallerIsLocalSystem && !context->CallerToken)
     {
         LogError("request '%S' has no caller identity - not started", params->cmdline);
+        if (notice)
+            g_PipeFailureNotice.Ended = g_PipeFailureNotice.NotShown = TRUE;
         status = ERROR_SUCCESS;
         goto cleanup;
     }
+    HANDLE wrapper = NULL;
     status = StartChild(params->connect_domain, params->connect_port, context->UserName, context->CommandLine, TRUE, TRUE, TRUE,
-                        context->CallerIsLocalSystem ? NULL : context->CallerToken);
+                        context->CallerIsLocalSystem ? NULL : context->CallerToken, notice ? &wrapper : NULL);
     context->CallerToken = NULL;
+    if (notice)
+    {
+        // Tracked from here by its wrapper. Not started: not shown. Started untracked (a full table - for a LocalSystem
+        // caller ERROR_NO_MORE_ITEMS comes only after the start): nothing will end it, and it may still be shown.
+        if (ERROR_SUCCESS == status && wrapper != NULL)
+            g_PipeFailureNotice.Wrapper = wrapper;
+        else
+        {
+            g_PipeFailureNotice.Ended = TRUE;
+            g_PipeFailureNotice.NotShown = (status != ERROR_NO_MORE_ITEMS);
+        }
+    }
     if (ERROR_SUCCESS != status)
     {
         win_perror("StartChild");
@@ -1407,6 +1506,8 @@ DWORD HandleServiceRefused(IN const struct msg_header* header)
 
     LogInfo("Qrexec service refused by daemon: domain '%S', service '%S', user '%s', local command '%s'",
         context->TargetDomain, context->ServiceName, context->UserName, context->CommandLine);
+    if (PipeFailureNoticeIs(context->RequestId.ident))
+        g_PipeFailureNotice.Ended = g_PipeFailureNotice.NotShown = TRUE;
 
     // TODO: notify user?
     // (FindServiceRequest already unlinked it: this thread owns it and frees it below)
@@ -1512,7 +1613,7 @@ static DWORD HandleExec(IN const struct msg_header* header, BOOL piped)
     if (commandLine)
     {
         // Start the wrapper that will take care of data vchan, launch the child and redirect child's IO to data vchan if piped==TRUE.
-        status = StartChild(exec->connect_domain, exec->connect_port, userName, commandLine, FALSE, piped, interactive, NULL);
+        status = StartChild(exec->connect_domain, exec->connect_port, userName, commandLine, FALSE, piped, interactive, NULL, NULL);
         if (ERROR_SUCCESS != status)
         {
             LogError("StartChild(%s) failed", commandLine);
@@ -1526,7 +1627,7 @@ static DWORD HandleExec(IN const struct msg_header* header, BOOL piped)
     {
         LogDebug("Parsing the command line failed");
         // parsing failed, most likely unknown service - start the wrapper with dummy command line to send non-zero exit code through data vchan
-        StartChild(exec->connect_domain, exec->connect_port, userName, L"dummy", FALSE, piped, interactive, NULL);
+        StartChild(exec->connect_domain, exec->connect_port, userName, L"dummy", FALSE, piped, interactive, NULL, NULL);
         status = ERROR_SUCCESS;
     }
 
@@ -1610,6 +1711,397 @@ static DWORD HandleDaemonMessage(void)
 
 static DWORD WINAPI ServiceCleanup(void);
 DWORD ProcessAutostarts(void);
+
+// Keeps our two senders of the pipe-failure notice apart: this agent's record step, and notifhost from
+// before its record open until it exits. A plain global mutex (ADR-qrexec): a user who takes the name
+// first can only make a sender find it held. notifhost carries a copy of this code with the same name.
+#define PIPE_FAILURE_SENDER_MUTEX L"Global\\QubesQrexecPipeFailureSender"
+
+typedef enum _PIPE_FAILURE_LOCK
+{
+    PipeFailureLockAcquired,
+    PipeFailureLockHeld,    // the other sender has it
+    PipeFailureLockError,
+} PIPE_FAILURE_LOCK;
+
+// Zero wait. On PipeFailureLockAcquired *mutex is owned and must go to PipeFailureSenderUnlock; on the
+// other two it is NULL.
+static PIPE_FAILURE_LOCK PipeFailureSenderLock(OUT HANDLE *mutex)
+{
+    DWORD waited, error;
+
+    *mutex = CreateMutexW(NULL, FALSE, PIPE_FAILURE_SENDER_MUTEX);
+    if (*mutex == NULL)
+    {
+        win_perror("CreateMutexW(" "Global\\QubesQrexecPipeFailureSender" ")");
+        return PipeFailureLockError;
+    }
+
+    waited = WaitForSingleObject(*mutex, 0);
+    if (waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED)
+        return PipeFailureLockAcquired;
+
+    error = GetLastError();
+    CloseHandle(*mutex);
+    *mutex = NULL;
+    if (waited == WAIT_TIMEOUT)
+        return PipeFailureLockHeld;
+
+    LogError("the pipe-failure sender lock could not be waited on (wait result 0x%lx, error 0x%lx)", waited, error);
+    return PipeFailureLockError;
+}
+
+static void PipeFailureSenderUnlock(IN HANDLE mutex)
+{
+    if (mutex == NULL)
+        return;
+    if (!ReleaseMutex(mutex))
+        win_perror("ReleaseMutex(pipe-failure sender lock)");
+    CloseHandle(mutex);
+}
+
+// Powers the qube off (design V2). The ERROR lines that say why are already written; at boot the PV console that
+// copies them to dom0 starts after this service, so first wait - never longer than the bound - for it to take
+// them (docs/ADR-logging.md, 2026-12-02 item 6). FALSE: the power-off was refused, and the caller falls back.
+static BOOL PowerOffQube(IN const WCHAR *reason)
+{
+    DWORD status;
+
+    LogConsoleDrain(QREXEC_POWEROFF_CONSOLE_WAIT_MS);
+    status = EnablePrivilege(SE_SHUTDOWN_NAME);
+    if (status != ERROR_SUCCESS)
+    {
+        win_perror2(status, "EnablePrivilege(SeShutdownPrivilege) for the power-off");
+        return FALSE;
+    }
+    status = InitiateShutdownW(NULL, (LPWSTR)reason, 0,
+                               SHUTDOWN_POWEROFF | SHUTDOWN_FORCE_OTHERS | SHUTDOWN_FORCE_SELF | SHUTDOWN_GRACE_OVERRIDE,
+                               SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_UNSTABLE);
+    if (status != ERROR_SUCCESS)
+    {
+        win_perror2(status, "InitiateShutdownW(power off)");
+        return FALSE;
+    }
+    LogInfo("power-off initiated: %s", reason);
+    return TRUE;
+}
+
+// The hello's half of "at boot" (design §3, §4, §25.1, O5): creates K. TRUE: this hello is the boot's first - K was
+// created now and no install stage is resuming - or K cannot be created at all (*bootKey NULL), which takes the hard
+// path too: without K there is no restart budget (§25.1). FALSE: K existed (an earlier hello of this boot, or the
+// installer's stage-entry create), or an install stage is resuming. *bootKey is K, open for read and write, or NULL.
+// A failed bookkeeping read never makes a hello softer: an unreadable marker is read as absent.
+static BOOL PipeFailureHelloAtBoot(OUT HKEY *bootKey)
+{
+    DWORD disposition = 0;
+    LSTATUS status;
+    ULONGLONG mark;
+    FILETIME now;
+    HKEY config;
+    BOOL resuming;
+
+    status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, QREXEC_HELLO_BOOT_KEY, 0, NULL, REG_OPTION_VOLATILE,
+                             KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, NULL, bootKey, &disposition);
+    if (status != ERROR_SUCCESS)
+    {
+        *bootKey = NULL;
+        win_perror2(status, "RegCreateKeyExW(QrexecHelloThisBoot): a pipe failure at this hello is the hard kind");
+        return TRUE;
+    }
+    if (disposition != REG_CREATED_NEW_KEY)
+        return FALSE;
+
+    GetSystemTimeAsFileTime(&now);
+    mark = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    status = RegSetValueExW(*bootKey, QREXEC_HELLO_KEY_BOOT, 0, REG_QWORD, (const BYTE *)&mark, sizeof(mark));
+    if (status != ERROR_SUCCESS)
+        win_perror2(status, "RegSetValueExW(QrexecHelloThisBoot\\Boot)");
+
+    status = RegOpenKeyExW(HKEY_LOCAL_MACHINE, REG_CONFIG_KEY, 0, KEY_QUERY_VALUE | KEY_SET_VALUE | KEY_WOW64_64KEY, &config);
+    if (status != ERROR_SUCCESS)
+    {
+        win_perror2(status, "RegOpenKeyExW(Qubes Tools) for the install-resume marker: read as absent");
+        return TRUE;
+    }
+    status = RegQueryValueExW(config, QREXEC_INSTALL_RESUME_VALUE, NULL, NULL, NULL, NULL);
+    resuming = (status == ERROR_SUCCESS);
+    if (resuming)
+    {
+        LogInfo("an install stage is resuming (QrexecInstallResume): this hello is not at boot");
+        status = RegDeleteValueW(config, QREXEC_INSTALL_RESUME_VALUE);
+        if (status != ERROR_SUCCESS)
+            win_perror2(status, "RegDeleteValueW(QrexecInstallResume): the next boot's first hello is not at boot either");
+    }
+    else if (status != ERROR_FILE_NOT_FOUND)
+        win_perror2(status, "RegQueryValueExW(QrexecInstallResume): read as absent");
+    RegCloseKey(config);
+    return !resuming;
+}
+
+// The record's fields (format v2, design §5).
+typedef struct _PIPE_FAILURE_RECORD_LINE
+{
+    char Name[32];   // this qube's name from qubesdb /name: 1-31 of [A-Za-z0-9_.-]
+    ULONGLONG Boot;  // the per-boot mark of the boot that wrote it
+    char First[17];  // YYYY-MM-DD HH:MM
+    char Last[17];
+    int Step;        // 1-7
+    DWORD Error;
+} PIPE_FAILURE_RECORD_LINE;
+
+// The line's shape, one class per byte: N a name byte or the padding after it, H a hex digit, D a decimal digit, S a step
+// 1-7; every other byte is itself. The fields sit at fixed offsets.
+static const char g_PipeFailureRecordShape[] =
+    "QWTPIPEFAIL2 name=NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN boot=HHHHHHHHHHHHHHHH first=DDDD-DD-DD DD:DD "
+    "last=DDDD-DD-DD DD:DD step=S error=HHHHHHHH\r\n";
+C_ASSERT(sizeof(g_PipeFailureRecordShape) - 1 == PIPE_FAILURE_RECORD_SIZE);
+
+static BOOL PipeFailureOwnedBySystem(IN HANDLE object)
+{
+    PSID owner = NULL;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    DWORD status = GetSecurityInfo(object, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION, &owner, NULL, NULL, NULL, &descriptor);
+    BOOL system = (status == ERROR_SUCCESS && owner != NULL && IsWellKnownSid(owner, WinLocalSystemSid));
+
+    if (status != ERROR_SUCCESS)
+        win_perror2(status, "GetSecurityInfo(owner)");
+    LocalFree(descriptor);
+    return system;
+}
+
+// Creates Q:\Qubes State owned by LocalSystem, or opens the existing one, and HOLDS it for the record step: opened
+// without FILE_SHARE_DELETE, it cannot be renamed or removed while held (design §28.2, §29). ERROR_SUCCESS: *dir is
+// held and is ours - a directory, not a reparse point, owned by LocalSystem. Anything else there is foreign: the record
+// is not kept (f5), and *dir is NULL.
+static DWORD PipeFailureStateDirOpen(OUT HANDLE *dir)
+{
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD status = ERROR_SUCCESS;
+    HANDLE held;
+
+    *dir = NULL;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(PIPE_FAILURE_RECORD_SDDL, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL))
+        return win_perror("ConvertStringSecurityDescriptorToSecurityDescriptorW(Qubes State)");
+    if (!CreateDirectoryW(PIPE_FAILURE_STATE_DIR, &sa) && GetLastError() != ERROR_ALREADY_EXISTS)
+        status = win_perror("CreateDirectoryW(Q:\\Qubes State): the record is not kept");
+    LocalFree(sa.lpSecurityDescriptor);
+    if (status != ERROR_SUCCESS)
+        return status;
+
+    held = CreateFileW(PIPE_FAILURE_STATE_DIR, FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | READ_CONTROL,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+    if (held == INVALID_HANDLE_VALUE)
+        return win_perror("CreateFileW(Q:\\Qubes State): the record is not kept");
+    if (!GetFileInformationByHandle(held, &info))
+    {
+        status = win_perror("GetFileInformationByHandle(Q:\\Qubes State): the record is not kept");
+        CloseHandle(held);
+        return status;
+    }
+    if (!(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        || !PipeFailureOwnedBySystem(held))
+    {
+        LogError("Q:\\Qubes State is not ours (attributes 0x%lx, or its owner is not LocalSystem): the record is not kept",
+                 info.dwFileAttributes);
+        CloseHandle(held);
+        return ERROR_ACCESS_DENIED;
+    }
+    *dir = held;
+    return ERROR_SUCCESS;
+}
+
+// The identity test on an open handle (design §5): a file of ours is a regular file, not a reparse point, owned by
+// LocalSystem and under 256 bytes. ERROR_ACCESS_DENIED: foreign - never sent, deleted or rewritten.
+static DWORD PipeFailureFileIsOurs(IN HANDLE file, OUT DWORD *size OPTIONAL)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+
+    if (!GetFileInformationByHandle(file, &info))
+        return win_perror("GetFileInformationByHandle(pipe-failure record)");
+    if ((info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) || info.nFileSizeHigh != 0
+        || info.nFileSizeLow >= 256 || !PipeFailureOwnedBySystem(file))
+        return ERROR_ACCESS_DENIED;
+    if (size)
+        *size = info.nFileSizeLow;
+    return ERROR_SUCCESS;
+}
+
+// Every delete of ours (design §5, the deleters): opened with DELETE without following a reparse point, the identity
+// test on that handle, then the delete through it. ERROR_ACCESS_DENIED: foreign, left alone.
+static DWORD PipeFailureDeleteIfOurs(IN const WCHAR *path)
+{
+    FILE_DISPOSITION_INFO disposition = { TRUE };
+    DWORD status;
+    HANDLE file = CreateFileW(path, DELETE | READ_CONTROL | FILE_READ_ATTRIBUTES,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+
+    if (file == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    status = PipeFailureFileIsOurs(file, NULL);
+    if (status == ERROR_SUCCESS && !SetFileInformationByHandle(file, FileDispositionInfo, &disposition, sizeof(disposition)))
+        status = win_perror("SetFileInformationByHandle(delete pipe-failure record)");
+    CloseHandle(file);
+    return status;
+}
+
+static void PipeFailureRecordFormat(OUT char *line, IN size_t cbLine, IN const PIPE_FAILURE_RECORD_LINE *record)
+{
+    _snprintf_s(line, cbLine, _TRUNCATE, "QWTPIPEFAIL2 name=%-31.31s boot=%016I64x first=%-16.16s last=%-16.16s step=%1d error=%08lx\r\n",
+                record->Name, record->Boot, record->First, record->Last, record->Step, record->Error);
+}
+
+// Strict: exactly the shape, a name of 1-31 allowed bytes then only spaces. FALSE: not a record of ours (corrupt).
+static BOOL PipeFailureRecordParse(IN const char *text, IN DWORD size, OUT PIPE_FAILURE_RECORD_LINE *record)
+{
+    char hex[17];
+    size_t i;
+    size_t nameLength = 0;
+
+    if (size != PIPE_FAILURE_RECORD_SIZE)
+        return FALSE;
+    for (i = 0; i < PIPE_FAILURE_RECORD_SIZE; i++)
+    {
+        char c = text[i];
+        switch (g_PipeFailureRecordShape[i])
+        {
+        case 'N':
+            if (c == ' ')
+                break;
+            if (nameLength != i - 18)
+                return FALSE;   // a name byte after the padding started
+            nameLength++;
+            break;
+        case 'H':
+            if (!isxdigit((unsigned char)c))
+                return FALSE;
+            break;
+        case 'D':
+            if (!isdigit((unsigned char)c))
+                return FALSE;
+            break;
+        case 'S':
+            if (c < '1' || c > '7')
+                return FALSE;
+            break;
+        default:
+            if (c != g_PipeFailureRecordShape[i])
+                return FALSE;
+        }
+    }
+    if (!PipeFailureNameValid(text + 18, nameLength))
+        return FALSE;
+    ZeroMemory(record, sizeof(*record));
+    CopyMemory(record->Name, text + 18, nameLength);
+    CopyMemory(hex, text + 55, 16);
+    hex[16] = 0;
+    record->Boot = _strtoui64(hex, NULL, 16);
+    CopyMemory(record->First, text + 78, 16);
+    CopyMemory(record->Last, text + 100, 16);
+    record->Step = text[122] - '0';
+    CopyMemory(hex, text + 130, 8);
+    hex[8] = 0;
+    record->Error = strtoul(hex, NULL, 16);
+    return TRUE;
+}
+
+// ERROR_SUCCESS: ours and well-formed, *record filled. ERROR_FILE_NOT_FOUND: absent. ERROR_ACCESS_DENIED: foreign.
+// ERROR_INVALID_DATA: ours and corrupt, to be replaced (design §5, correction 5). Anything else: it could not be read.
+// Call it with the state directory held.
+static DWORD PipeFailureRecordRead(OUT PIPE_FAILURE_RECORD_LINE *record)
+{
+    char text[256];
+    DWORD size = 0;
+    DWORD got = 0;
+    DWORD status;
+    HANDLE file = CreateFileW(PIPE_FAILURE_RECORD, GENERIC_READ | READ_CONTROL,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+
+    if (file == INVALID_HANDLE_VALUE)
+    {
+        status = GetLastError();
+        if (status == ERROR_FILE_NOT_FOUND)
+            return ERROR_FILE_NOT_FOUND;
+        return win_perror2(status, "CreateFileW(qrexec-pipe-failure.txt)");
+    }
+    status = PipeFailureFileIsOurs(file, &size);
+    if (status == ERROR_SUCCESS)
+    {
+        if (!ReadFile(file, text, size, &got, NULL))
+            status = win_perror("ReadFile(qrexec-pipe-failure.txt)");
+        else if (got != size)
+            status = ERROR_HANDLE_EOF;
+    }
+    CloseHandle(file);
+    if (status != ERROR_SUCCESS)
+        return status;
+    return PipeFailureRecordParse(text, size, record) ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+}
+
+// Every write of ours (design §5, correction 5): the temp file made new with the record's descriptor, written and
+// flushed, then moved over the record. A power loss leaves the old record or the new one, and possibly a temp of ours,
+// which the next write deletes. Call it with the state directory held, and only when the record is absent, ours or
+// another qube's.
+static DWORD PipeFailureRecordWrite(IN const PIPE_FAILURE_RECORD_LINE *record)
+{
+    char line[PIPE_FAILURE_RECORD_SIZE + 1];
+    SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, FALSE };
+    FILE_DISPOSITION_INFO disposition = { TRUE };
+    DWORD written = 0;
+    DWORD status;
+    HANDLE tmp;
+
+    PipeFailureRecordFormat(line, sizeof(line), record);
+    if (strlen(line) != PIPE_FAILURE_RECORD_SIZE)
+    {
+        LogError("the record line is %Iu bytes, not %d: the record is not kept", strlen(line), PIPE_FAILURE_RECORD_SIZE);
+        return ERROR_INVALID_DATA;
+    }
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(PIPE_FAILURE_RECORD_SDDL, SDDL_REVISION_1, &sa.lpSecurityDescriptor, NULL))
+        return win_perror("ConvertStringSecurityDescriptorToSecurityDescriptorW(record)");
+    // CREATE_NEW never opens an existing name, so nothing planted there is written through.
+    tmp = CreateFileW(PIPE_FAILURE_RECORD_TMP, GENERIC_WRITE | DELETE, 0, &sa, CREATE_NEW,
+                      FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, NULL);
+    if (tmp == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS)
+    {
+        // A temp of ours left by an interrupted write goes; anything else of that name is foreign.
+        status = PipeFailureDeleteIfOurs(PIPE_FAILURE_RECORD_TMP);
+        if (status == ERROR_SUCCESS)
+            tmp = CreateFileW(PIPE_FAILURE_RECORD_TMP, GENERIC_WRITE | DELETE, 0, &sa, CREATE_NEW,
+                              FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH, NULL);
+        else
+            SetLastError(status);
+    }
+    status = (tmp == INVALID_HANDLE_VALUE) ? GetLastError() : ERROR_SUCCESS;
+    LocalFree(sa.lpSecurityDescriptor);
+    if (status != ERROR_SUCCESS)
+        return win_perror2(status, "CreateFileW(qrexec-pipe-failure.tmp): the record is not kept");
+
+    if (!WriteFile(tmp, line, PIPE_FAILURE_RECORD_SIZE, &written, NULL))
+        status = win_perror("WriteFile(qrexec-pipe-failure.tmp): the record is not kept");
+    else if (written != PIPE_FAILURE_RECORD_SIZE)
+        status = win_perror2(ERROR_WRITE_FAULT, "WriteFile(qrexec-pipe-failure.tmp) short: the record is not kept");
+    else if (!FlushFileBuffers(tmp))
+        status = win_perror("FlushFileBuffers(qrexec-pipe-failure.tmp): the record is not kept");
+    if (status != ERROR_SUCCESS)
+    {
+        if (!SetFileInformationByHandle(tmp, FileDispositionInfo, &disposition, sizeof(disposition)))
+            win_perror("SetFileInformationByHandle(delete qrexec-pipe-failure.tmp)");
+        CloseHandle(tmp);
+        return status;
+    }
+    CloseHandle(tmp);
+    if (!MoveFileExW(PIPE_FAILURE_RECORD_TMP, PIPE_FAILURE_RECORD, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        status = win_perror("MoveFileExW(qrexec-pipe-failure.tmp, qrexec-pipe-failure.txt): the record is not kept");
+        (void)PipeFailureDeleteIfOurs(PIPE_FAILURE_RECORD_TMP);
+        return status;
+    }
+    return ERROR_SUCCESS;
+}
 
 /**
  * @brief Vchan event loop.
@@ -1823,10 +2315,17 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
                 // not exist and a caller's connect fails with ERROR_FILE_NOT_FOUND. A resume that fails
                 // leaves it that way: callers keep failing visibly and calls from dom0 are still served.
                 // daemonConnected is never cleared, so this runs once.
-                if (ResumeThread(pipeServerThread) == (DWORD)-1)
+                if (!pipeServerThread)
                 {
+                    LogError("trigger pipe not opened: start step %d failed (error 0x%lx); calls made inside the qube keep failing",
+                        g_PipeStartStep, g_PipeStartError);
+                }
+                else if (ResumeThread(pipeServerThread) == (DWORD)-1)
+                {
+                    g_PipeStartStep = 5;
+                    g_PipeStartError = GetLastError();
                     LogError("trigger pipe not opened: ResumeThread failed (error 0x%lx); calls made inside the qube keep failing",
-                        GetLastError());
+                        g_PipeStartError);
                 }
                 else
                 {
@@ -1838,7 +2337,14 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
                     if (pipeWaited == WAIT_OBJECT_0)
                         LogInfo("hello sent to the daemon: the trigger pipe is open for calls made inside the qube");
                     else if (pipeWaited == WAIT_OBJECT_0 + 1)
-                        LogError("trigger pipe not opened: its accept loop ended (its error is logged above); calls made inside the qube keep failing");
+                    {
+                        // The loop's own return value is the error (design §5, step 6).
+                        g_PipeStartStep = 6;
+                        if (!GetExitCodeThread(pipeServerThread, &g_PipeStartError))
+                            g_PipeStartError = GetLastError();
+                        LogError("trigger pipe not opened: its accept loop ended (error 0x%lx); calls made inside the qube keep failing",
+                            g_PipeStartError);
+                    }
                     else if (pipeWaited == WAIT_OBJECT_0 + 2)
                         LogInfo("stop requested before the trigger pipe opened");
                     else
@@ -1967,6 +2473,43 @@ static BOOL UnqueueServiceRequest(PSERVICE_REQUEST request)
     }
     LeaveCriticalSection(&g_RequestCriticalSection);
     return found;
+}
+
+// Sends a filled request to the daemon as MSG_TRIGGER_SERVICE4 and leaves it queued for its reply; the reply's
+// handler frees it. Not ERROR_SUCCESS: the request is not queued and the caller frees it - unless *taken, when the
+// main thread already took it and frees it. Used by the trigger pipe's client threads and by the agent's own notice.
+static DWORD AgentSendTrigger(IN PSERVICE_REQUEST context, OUT BOOL *taken)
+{
+    *taken = FALSE;
+    // MSG_TRIGGER_SERVICE4: fixed part + NUL-terminated service name. The source domain stays EMPTY, exactly as
+    // upstream's qrexec-client-vm sends it unless a source qube is given.
+    size_t nameSize = strlen(context->ServiceName) + 1;
+    size_t triggerSize = sizeof(struct trigger_service_params4_fixed) + nameSize;
+    PBYTE trigger = calloc(1, triggerSize);
+    if (!trigger)
+        return ERROR_OUTOFMEMORY;
+    struct trigger_service_params4_fixed *fixed = (struct trigger_service_params4_fixed *)trigger;
+    CopyMemory(fixed->target_domain, context->TargetDomain, sizeof(fixed->target_domain));
+    fixed->target_domain[sizeof(fixed->target_domain) - 1] = 0;
+    fixed->request_id = context->RequestId;
+    CopyMemory(trigger + sizeof(*fixed), context->ServiceName, nameSize);
+    // Queue the request BEFORE the trigger goes out: the daemon's MSG_SERVICE_CONNECT/REFUSED is matched on the main
+    // thread, and a reply that arrives before the insert found nothing pending ("request not pending") and failed a
+    // legitimate call. If the send fails, take it back out before the caller frees it.
+    EnterCriticalSection(&g_RequestCriticalSection);
+    InsertTailList(&g_RequestList, &context->ListEntry);
+    LeaveCriticalSection(&g_RequestCriticalSection);
+
+    BOOL sent = VchanSendMessage(g_DaemonVchan, MSG_TRIGGER_SERVICE4_ID, trigger, (ULONG)triggerSize, L"trigger_service_params4");
+    free(trigger);
+    if (!sent)
+    {
+        LogError("sending trigger params to daemon failed");
+        if (!UnqueueServiceRequest(context))
+            *taken = TRUE;
+        return ERROR_INVALID_FUNCTION;
+    }
+    return ERROR_SUCCESS;
 }
 
 /**
@@ -2158,39 +2701,12 @@ DWORD WINAPI PipeClientThread(PVOID param)
     QpsDisconnectClient(ctx->server, ctx->id);
     clientDisconnected = TRUE;
 
-    // MSG_TRIGGER_SERVICE4: fixed part + NUL-terminated service name. The source domain stays EMPTY, exactly as
-    // upstream's qrexec-client-vm sends it unless a source qube is given.
-    size_t nameSize = strlen(context->ServiceName) + 1;
-    size_t triggerSize = sizeof(struct trigger_service_params4_fixed) + nameSize;
-    PBYTE trigger = calloc(1, triggerSize);
-    if (!trigger)
+    BOOL taken = FALSE;
+    status = AgentSendTrigger(context, &taken);
+    if (ERROR_SUCCESS != status)
     {
-        status = ERROR_OUTOFMEMORY;
-        goto cleanup;
-    }
-    struct trigger_service_params4_fixed *fixed = (struct trigger_service_params4_fixed *)trigger;
-    CopyMemory(fixed->target_domain, context->TargetDomain, sizeof(fixed->target_domain));
-    fixed->target_domain[sizeof(fixed->target_domain) - 1] = 0;
-    fixed->request_id = context->RequestId;
-    CopyMemory(trigger + sizeof(*fixed), context->ServiceName, nameSize);
-    // Queue the request BEFORE the trigger goes out: the daemon's MSG_SERVICE_CONNECT/REFUSED is matched on the main
-    // thread, and a reply that arrives before the insert found nothing pending ("request not pending") and failed a
-    // legitimate call. If the send fails, take it back out before cleanup frees it.
-    EnterCriticalSection(&g_RequestCriticalSection);
-    InsertTailList(&g_RequestList, &context->ListEntry);
-    LeaveCriticalSection(&g_RequestCriticalSection);
-
-    BOOL sent = VchanSendMessage(g_DaemonVchan, MSG_TRIGGER_SERVICE4_ID, trigger, (ULONG)triggerSize, L"trigger_service_params4");
-    free(trigger);
-    if (!sent)
-    {
-        LogError("sending trigger params to daemon failed");
-        status = ERROR_INVALID_FUNCTION;
-        if (!UnqueueServiceRequest(context))
-        {
-            // the main thread already took it (a reply to a partly sent trigger): it owns and frees it now
-            context = NULL;
-        }
+        if (taken)
+            context = NULL; // the main thread already took it (a reply to a partly sent trigger): it owns and frees it now
         goto cleanup;
     }
 
@@ -2343,51 +2859,77 @@ DWORD WINAPI ServiceExecutionThread(void* param)
 
     // ProcessAutostarts() is called from WatchForEvents after qubesdb is reachable, not here.
 
+    // THE TRIGGER PIPE'S START STEPS STORE THEIR FAILURE AND GO ON (design §5, §6): the service still connects to dom0
+    // and sends its hello, which is where a failure is told and acted on. pipeServerThread stays NULL when a step failed.
+    PIPE_SERVER pipeServer = NULL;
+    pipeServerThread = NULL;
+    sd = NULL;
+    acl = NULL;
     status = CreatePublicPipeSecurityDescriptor(&sd, &acl);
     if (status != ERROR_SUCCESS)
-        return win_perror("create pipe security descriptor");
-
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = FALSE;
-    sa.lpSecurityDescriptor = sd;
-
-    // initialize pipe server for local clients
-    PIPE_SERVER pipeServer = NULL;
-    status = QpsCreate(TRIGGER_PIPE_NAME,
-        4096, // pipe buffers
-        4096, // read buffer
-        1000, // write timeout
-        ClientConnectedCallback,
-        NULL,
-        NULL,
-        NULL,
-        &sa,
-        &pipeServer);
-
-    if (ERROR_SUCCESS != status)
-        win_perror2(status, "create pipe server");
-    // Every caller's identity is taken from its pipe (fix A); a request without one is refused (PipeClientThread).
-    QpsEnableClientTokens(pipeServer);
-
-    LogVerbose("pipe server: %p", pipeServer);
-
-    // The accept thread is created suspended, so the trigger pipe does not exist yet: a caller
-    // inside the qube is not accepted before the control channel is connected and the hello is
-    // sent. WatchForEvents resumes the thread at that point. A stop before then ends it with the
-    // wait and the kill below, as it ends a running one.
-    // The accept loop sets g_TriggerPipeListening once the pipe exists; WatchForEvents waits for it
-    // before starting advertise-tools. Manual reset: it stays set once the pipe exists.
-    g_TriggerPipeListening = CreateEvent(NULL, TRUE, FALSE, NULL);
-    if (!g_TriggerPipeListening)
     {
-        status = GetLastError();
-        return win_perror2(status, "create trigger pipe event");
+        g_PipeStartStep = 1;
+        g_PipeStartError = win_perror2(status, "create pipe security descriptor: the trigger pipe is not opened");
     }
-    pipeServerThread = CreateThread(NULL, 0, PipeServerThread, pipeServer, CREATE_SUSPENDED, NULL);
-    if (!pipeServerThread)
+    else if (sd == NULL)
     {
-        status = GetLastError();
-        return win_perror2(status, "create pipe server thread");
+        // H5: success with no descriptor (a failed allocation inside it) would give the pipe the default DACL.
+        g_PipeStartStep = 2;
+        g_PipeStartError = ERROR_NOT_ENOUGH_MEMORY;
+        LogError("the pipe security descriptor came back empty: the trigger pipe is not opened");
+    }
+    else
+    {
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = FALSE;
+        sa.lpSecurityDescriptor = sd;
+
+        // initialize pipe server for local clients
+        status = QpsCreate(TRIGGER_PIPE_NAME,
+            4096, // pipe buffers
+            4096, // read buffer
+            1000, // write timeout
+            ClientConnectedCallback,
+            NULL,
+            NULL,
+            NULL,
+            &sa,
+            &pipeServer);
+        if (ERROR_SUCCESS != status)
+        {
+            g_PipeStartStep = 6;
+            g_PipeStartError = win_perror2(status, "create pipe server: the trigger pipe is not opened");
+            pipeServer = NULL;
+        }
+    }
+
+    if (pipeServer)
+    {
+        // Every caller's identity is taken from its pipe (fix A); a request without one is refused (PipeClientThread).
+        QpsEnableClientTokens(pipeServer);
+        LogVerbose("pipe server: %p", pipeServer);
+
+        // The accept thread is created suspended, so the trigger pipe does not exist yet: a caller
+        // inside the qube is not accepted before the control channel is connected and the hello is
+        // sent. WatchForEvents resumes the thread at that point. A stop before then ends it with the
+        // wait and the kill below, as it ends a running one.
+        // The accept loop sets g_TriggerPipeListening once the pipe exists; WatchForEvents waits for it
+        // before starting advertise-tools. Manual reset: it stays set once the pipe exists.
+        g_TriggerPipeListening = CreateEvent(NULL, TRUE, FALSE, NULL);
+        if (!g_TriggerPipeListening)
+        {
+            g_PipeStartStep = 3;
+            g_PipeStartError = win_perror("create trigger pipe event: the trigger pipe is not opened");
+        }
+        else
+        {
+            pipeServerThread = CreateThread(NULL, 0, PipeServerThread, pipeServer, CREATE_SUSPENDED, NULL);
+            if (!pipeServerThread)
+            {
+                g_PipeStartStep = 4;
+                g_PipeStartError = win_perror("create pipe server thread: the trigger pipe is not opened");
+            }
+        }
     }
 
     LogVerbose("pipe thread: %p, entering loop", pipeServerThread);
@@ -2399,10 +2941,13 @@ DWORD WINAPI ServiceExecutionThread(void* param)
     ServiceCleanup();
     // FIXME: pipe server doesn't have the ability for graceful stop
 
-    LogDebug("Waiting for the pipe server thread to exit");
-    if (WaitForSingleObject(pipeServerThread, 1000) != WAIT_OBJECT_0)
-        TerminateThread(pipeServerThread, 0);
-    CloseHandle(pipeServerThread);
+    if (pipeServerThread)
+    {
+        LogDebug("Waiting for the pipe server thread to exit");
+        if (WaitForSingleObject(pipeServerThread, 1000) != WAIT_OBJECT_0)
+            TerminateThread(pipeServerThread, 0);
+        CloseHandle(pipeServerThread);
+    }
 
     LocalFree(acl);
     LocalFree(sd);
