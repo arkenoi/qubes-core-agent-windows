@@ -99,6 +99,8 @@ typedef struct _PIPE_FAILURE_NOTICE_CALL
     HANDLE Wrapper;           // the wrapper serving it, once started and tracked; NULL otherwise
     BOOL Ended;               // nothing more can come of it: refused, not started, or its wrapper exited
     BOOL NotShown;            // positive evidence that dom0 did not show it (§4 corrections 6 and 7)
+    BOOL Refused;             // dom0 refused it: a policy decision, never retried (§33)
+    BOOL Retry;               // a resend (§33): the failure's action was taken at its first call's end
     ULONGLONG Attempt;        // the attempt id passed to notifhost
     const WCHAR *AttemptName; // the value it was written to: Attempt (kept) or AttemptUnkept (§26.1)
     BOOL AttemptWritten;      // that write succeeded, so its absence is evidence (§25.2)
@@ -1515,7 +1517,7 @@ DWORD HandleServiceRefused(IN const struct msg_header* header)
     LogInfo("Qrexec service refused by daemon: domain '%S', service '%S', user '%s', local command '%s'",
         context->TargetDomain, context->ServiceName, context->UserName, context->CommandLine);
     if (PipeFailureNoticeIs(context->RequestId.ident))
-        g_PipeFailureNotice.Ended = g_PipeFailureNotice.NotShown = TRUE;
+        g_PipeFailureNotice.Ended = g_PipeFailureNotice.NotShown = g_PipeFailureNotice.Refused = TRUE;
 
     // TODO: notify user?
     // (FindServiceRequest already unlinked it: this thread owns it and frees it below)
@@ -2278,6 +2280,22 @@ typedef struct _PIPE_FAILURE_TELL
     char EarlierWhen[17];
 } PIPE_FAILURE_TELL;
 
+// The retry (§33): a notice the qube stays up after, not shown and not refused by policy, is sent again 1 s later,
+// rising to 30 s over ten steps, then every 30 s, until a send ends without not-shown evidence. Never at boot: a
+// power-off is not delayed for it.
+static const DWORD g_PipeFailureRetryMs[10] = { 1000, 1460, 2130, 3110, 4540, 6610, 9650, 14080, 20550, 30000 };
+
+typedef struct _PIPE_FAILURE_RETRY
+{
+    BOOL Armed;
+    int Count;              // resends since the gate's own send
+    ULONGLONG Due;          // GetTickCount64 of the next send
+    PIPE_FAILURE_SEND Kind; // the last send, as it went
+    PIPE_FAILURE_TELL Tell;
+    BOOL Failing;
+} PIPE_FAILURE_RETRY;
+static PIPE_FAILURE_RETRY g_PipeFailureRetry;
+
 // What the user reads. PROPOSED wording (scratchpad hf-notice-wording-proposal-1202.md), awaiting the owner. No quotes:
 // it goes inside quoted arguments of notifhost's command line.
 static const WCHAR *g_PipeStepText[8] = {
@@ -2366,6 +2384,12 @@ static BOOL PipeFailureNoticeSend(IN PIPE_FAILURE_SEND kind, IN const PIPE_FAILU
         free(cmd);
         return FALSE;
     }
+
+    g_PipeFailureRetry.Armed = FALSE;
+    g_PipeFailureRetry.Kind = kind;
+    g_PipeFailureRetry.Failing = failing;
+    if (tell != &g_PipeFailureRetry.Tell)
+        g_PipeFailureRetry.Tell = *tell;
 
     // The marks go BEFORE the trigger (§4, §26.1, O1). A failed write sends anyway (§25.3).
     if (kind == PipeFailureSendVolatile)
@@ -2602,6 +2626,8 @@ static BOOL PipeFailureFailing(IN BOOL atBoot)
         LogInfo("pipe failure at step %d held until the notice in flight ends", g_PipeStartStep);
         return FALSE;
     }
+    g_PipeFailureRetry.Armed = FALSE;
+    g_PipeFailureRetry.Count = 0;
     kind = PipeFailureGateFailing(&tell);
     g_PipeFailureEpisode = TRUE;
     if (kind != PipeFailureSendNone && PipeFailureNoticeSend(kind, &tell, TRUE, atBoot))
@@ -2681,6 +2707,7 @@ static void PipeFailureGateHealthy(void)
         return;
     }
     LogInfo("waiting pipe failure record: gate row %S, its warning is sent", row);
+    g_PipeFailureRetry.Count = 0;
     if (!PipeFailureNoticeSend(kind, &tell, FALSE, FALSE))
         LogError("the waiting record's warning waits for a start with a sender");
 }
@@ -2735,27 +2762,64 @@ static BOOL PipeFailureNoticeAct(void)
             LogError("the acknowledged record could not be deleted (error 0x%lx): it is told once more at a later boot", status);
     }
 
-    if (call.Failing)
-        return PipeFailureAfterFailing(call.AtBoot, notShown, notShown ? 2 : 1, call.Step, call.Error);
-    LogInfo("the waiting record's warning call ended%S", notShown ? " without being shown" : "");
+    if (call.Failing && !call.Retry && PipeFailureAfterFailing(call.AtBoot, notShown, notShown ? 2 : 1, call.Step, call.Error))
+        return TRUE;
+    if (!call.Failing)
+        LogInfo("the waiting record's warning call ended%S", notShown ? " without being shown" : "");
     if (g_PipeFailureHeld)
     {
         g_PipeFailureHeld = FALSE;
         return PipeFailureFailing(FALSE);
     }
+
+    // The qube stays up after this notice: the retry (§33).
+    if (g_PoweringOff)
+        return FALSE;
+    if (call.Refused)
+        LogWarning("the pipe-failure notice was refused by dom0's policy: not sent again");
+    else if (notShown)
+    {
+        DWORD delay = g_PipeFailureRetryMs[(g_PipeFailureRetry.Count < 9) ? g_PipeFailureRetry.Count : 9];
+        if (g_PipeFailureRetry.Count < 10)
+            LogWarning("the pipe-failure notice was not shown in dom0: sent again in %lu ms", delay);
+        else if (g_PipeFailureRetry.Count == 10)
+            LogWarning("the pipe-failure notice is still not shown in dom0: sent again every %lu ms, logged again when a send "
+                       "ends without that evidence", delay);
+        g_PipeFailureRetry.Count++;
+        g_PipeFailureRetry.Due = GetTickCount64() + delay;
+        g_PipeFailureRetry.Armed = TRUE;
+    }
+    else if (call.Retry)
+        LogInfo("the pipe-failure notice's resend %d ended without not-shown evidence: not sent again", g_PipeFailureRetry.Count);
     return FALSE;
 }
 
-// The main wait's timeout: an at-boot notice call in flight shortens it to that call's bound.
+// The retry's send (§33), at the loop top once it is due and no call is in flight.
+static void PipeFailureRetrySend(void)
+{
+    if (!g_PipeFailureRetry.Armed || g_PipeFailureNotice.Active || g_PoweringOff || GetTickCount64() < g_PipeFailureRetry.Due)
+        return;
+    g_PipeFailureRetry.Armed = FALSE;
+    if (PipeFailureNoticeSend(g_PipeFailureRetry.Kind, &g_PipeFailureRetry.Tell, g_PipeFailureRetry.Failing, FALSE))
+        g_PipeFailureNotice.Retry = TRUE;
+    else
+        LogError("the pipe-failure notice's resend found no sender: not sent again");
+}
+
+// The main wait's timeout: an at-boot notice call in flight shortens it to that call's bound, a waiting retry to its
+// due time.
 static DWORD PipeFailureWaitTimeout(IN DWORD timeout)
 {
-    ULONGLONG now, left;
+    ULONGLONG now = GetTickCount64(), until;
 
-    if (!g_PipeFailureNotice.Active || g_PipeFailureNotice.Ended || !g_PipeFailureNotice.AtBoot)
+    if (g_PipeFailureNotice.Active && !g_PipeFailureNotice.Ended && g_PipeFailureNotice.AtBoot)
+        until = g_PipeFailureNotice.Deadline;
+    else if (g_PipeFailureRetry.Armed && !g_PipeFailureNotice.Active)
+        until = g_PipeFailureRetry.Due;
+    else
         return timeout;
-    now = GetTickCount64();
-    left = (g_PipeFailureNotice.Deadline > now) ? g_PipeFailureNotice.Deadline - now : 0;
-    return (timeout == INFINITE || left < timeout) ? (DWORD)left : timeout;
+    until = (until > now) ? until - now : 0;
+    return (timeout == INFINITE || until < timeout) ? (DWORD)until : timeout;
 }
 
 /**
@@ -2838,6 +2902,7 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
             status = QREXEC_SVC_EXIT_PIPE_RECOVERY;
             break;
         }
+        PipeFailureRetrySend();
 
         // THE WAIT SET IS CAPPED AT THE API LIMIT. WaitForMultipleObjects fails outright with
         // ERROR_INVALID_PARAMETER when nCount exceeds MAXIMUM_WAIT_OBJECTS (64), and this array is
@@ -2911,8 +2976,8 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
 
         if (WAIT_TIMEOUT == signaledEvent)
         {
-            // The windowed case: rotate to the next slice of the handle set. Or an at-boot pipe-failure notice's bound:
-            // the action at the loop's top acts on it.
+            // The windowed case: rotate to the next slice of the handle set. Or an at-boot pipe-failure notice's bound,
+            // or its retry's due time: the loop's top acts on them.
             continue;
         }
 
