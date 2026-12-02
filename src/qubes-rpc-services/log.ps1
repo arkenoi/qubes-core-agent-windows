@@ -166,7 +166,35 @@ function Write-QwtLogLine {
         if ($null -eq $global:qwtLogPath) { LogStart }
         $path = $global:qwtLogPath
     }
-    return (QwtAppendLine $path "[$(Get-Date -Format 'yyyyMMdd.HHmmss.fff')-$PID-$Level] $Message")
+    $line = "[$(Get-Date -Format 'yyyyMMdd.HHmmss.fff')-$PID-$Level] $Message"
+    $ok = QwtAppendLine $path $line
+    if ($Level -eq 'E') { QwtConsoleLine ([IO.Path]::GetFileNameWithoutExtension("$path") -replace '-\d{8}$', '') $line }
+    return $ok
+}
+
+# EVERY ERROR LINE ALSO GOES TO dom0, as windows-utils log.c's LogToConsole does for our programs:
+# xencons_monitor serves the qube's Xen PV console as a message pipe that only SYSTEM and Administrators
+# can open, and dom0 logs the console outside the qube. One connect attempt, one write well under the
+# pipe's 1024-byte buffer, close. It never throws and logs nothing itself; a copy that does not go
+# through (no console yet, a user token) is counted and the next one that does says how many.
+# Printable ASCII on one line: dom0 terminals render that file.
+function QwtConsoleLine([string]$Module, [string]$Line) {
+    if (-not (Get-Variable -Name QwtConsoleMissed -Scope Script -ErrorAction SilentlyContinue)) { $script:QwtConsoleMissed = 0 }
+    $p = $null
+    try {
+        $p = New-Object System.IO.Pipes.NamedPipeClientStream('.', 'ProtectedPrefix\Administrators\xencons\default', [System.IO.Pipes.PipeDirection]::Out)
+        $p.Connect(0)
+        $text = ("QWT $Module $Line" -replace '[\r\n]+', ' ' -replace '[^\x20-\x7E]', '?')
+        if ($text.Length -gt 400) { $text = $text.Substring(0, 400) }
+        if ($script:QwtConsoleMissed -gt 0) { $text += " ($($script:QwtConsoleMissed) earlier error line(s) of this process not copied)" }
+        $bytes = [Text.Encoding]::ASCII.GetBytes("`r`n$text`r`n")
+        $p.Write($bytes, 0, $bytes.Length)
+        $script:QwtConsoleMissed = 0
+    } catch {
+        $script:QwtConsoleMissed++
+    } finally {
+        if ($p) { try { $p.Dispose() } catch { } }
+    }
 }
 
 function LogAppendLine {
