@@ -2116,7 +2116,11 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
     DWORD status = ERROR_INVALID_FUNCTION;
     BOOL run = TRUE;
     BOOL daemonConnected = FALSE;
-    HANDLE waitObjects[2 + MAX_FDS];
+    HANDLE waitObjects[3 + MAX_FDS];
+    // The accept thread is in the wait set (index 2) from the moment the pipe exists until its first signal: an accept
+    // loop that ends mid-session is step 7 (design §8). One that ended before the pipe existed is step 6, told by the
+    // hello, and never enters the set. An exited thread stays signalled, so it leaves the set at once.
+    BOOL acceptWatched = FALSE;
     // Rotation cursor for the windowed wait below, and the consecutive-failure counter that keeps
     // a persistent wait failure from becoming a tight spin.
     int   waitScanStart = 0;
@@ -2193,7 +2197,10 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
                 liveConnections++;
         }
 
-        DWORD waitObjectsIndex = 2;
+        const DWORD prefix = acceptWatched ? 3 : 2;
+        if (acceptWatched)
+            waitObjects[2] = pipeServerThread;
+        DWORD waitObjectsIndex = prefix;
         int slotsExamined = 0;
         // add registered processes's handles to watch
         for (int n = 0; n < MAX_FDS && waitObjectsIndex < MAXIMUM_WAIT_OBJECTS; n++)
@@ -2206,7 +2213,7 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
             }
         }
 
-        const BOOL windowed = (liveConnections > (int)(MAXIMUM_WAIT_OBJECTS - 2));
+        const BOOL windowed = (liveConnections > (int)(MAXIMUM_WAIT_OBJECTS - prefix));
         if (windowed)
         {
             // ON ENTRY, then at most once per CONN_WAIT_WINDOW_LOG_EVERY passes. This is a state
@@ -2216,7 +2223,7 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
             if (!wasWindowed || (windowedPasses % CONN_WAIT_WINDOW_LOG_EVERY) == 0)
             {
                 LogWarning("connection wait set windowed: %d live connections exceed the %d-handle wait limit",
-                    liveConnections, (int)MAXIMUM_WAIT_OBJECTS - 2);
+                    liveConnections, (int)(MAXIMUM_WAIT_OBJECTS - prefix));
             }
             windowedPasses++;
             // ADVANCE BY THE SLOTS ACTUALLY EXAMINED, not by the handle capacity. The table is
@@ -2335,7 +2342,10 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
                     HANDLE pipeWait[3] = { g_TriggerPipeListening, pipeServerThread, stopEvent };
                     DWORD pipeWaited = WaitForMultipleObjects(stopEvent ? 3 : 2, pipeWait, FALSE, INFINITE);
                     if (pipeWaited == WAIT_OBJECT_0)
+                    {
+                        acceptWatched = TRUE;
                         LogInfo("hello sent to the daemon: the trigger pipe is open for calls made inside the qube");
+                    }
                     else if (pipeWaited == WAIT_OBJECT_0 + 1)
                     {
                         // The loop's own return value is the error (design §5, step 6).
@@ -2400,6 +2410,17 @@ static DWORD WatchForEvents(HANDLE stopEvent, HANDLE pipeServerThread)
         out:
             LeaveCriticalSection(&g_DaemonCriticalSection);
             ReportTableFull();
+            continue;
+        }
+
+        if (prefix == 3 && signaledEvent == 2) // the accept thread ended mid-session
+        {
+            acceptWatched = FALSE;
+            g_PipeStartStep = 7;
+            if (!GetExitCodeThread(pipeServerThread, &g_PipeStartError))
+                g_PipeStartError = GetLastError();
+            LogError("the trigger pipe's accept loop ended (error 0x%lx): calls made inside the qube fail from now on",
+                g_PipeStartError);
             continue;
         }
 
