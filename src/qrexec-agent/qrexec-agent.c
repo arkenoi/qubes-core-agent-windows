@@ -2330,14 +2330,14 @@ static void PipeFailureNoticeText(IN const PIPE_FAILURE_TELL *tell, IN BOOL fail
 // The notice, through this agent's own trigger (the pipe that failed is the one qrexec-client-vm needs): qubes.Notifications
 // at @default, run as SYSTEM by notifhost --stdio. FALSE: no sender (notifhost.exe absent, or the command line does not
 // fit, §25.5) and nothing was triggered. TRUE: a call exists; the action acts when it ends.
-static BOOL PipeFailureNoticeSend(IN PIPE_FAILURE_SEND send, IN const PIPE_FAILURE_TELL *tell, IN BOOL failing, IN BOOL atBoot)
+static BOOL PipeFailureNoticeSend(IN PIPE_FAILURE_SEND kind, IN const PIPE_FAILURE_TELL *tell, IN BOOL failing, IN BOOL atBoot)
 {
     WCHAR dir[MAX_PATH], notifhost[MAX_PATH], summary[256], body[1024];
     const size_t cchCmd = 4096;
     WCHAR *cmd = NULL;
-    const WCHAR *ack = (send == PipeFailureSendKept) ? L" --ack-deletes \"" PIPE_FAILURE_RECORD L"\""
-                     : (send == PipeFailureSendVolatile) ? L" --ack-deletes-volatile" : L"";
-    const WCHAR *attemptName = (send == PipeFailureSendKept) ? QREXEC_HELLO_KEY_ATTEMPT : QREXEC_HELLO_KEY_ATTEMPT_UNKEPT;
+    const WCHAR *ack = (kind == PipeFailureSendKept) ? L" --ack-deletes \"" PIPE_FAILURE_RECORD L"\""
+                     : (kind == PipeFailureSendVolatile) ? L" --ack-deletes-volatile" : L"";
+    const WCHAR *attemptName = (kind == PipeFailureSendKept) ? QREXEC_HELLO_KEY_ATTEMPT : QREXEC_HELLO_KEY_ATTEMPT_UNKEPT;
     ULONGLONG boot = 0, attempt;
     PSERVICE_REQUEST request = NULL;
     BOOL taken = FALSE;
@@ -2368,7 +2368,7 @@ static BOOL PipeFailureNoticeSend(IN PIPE_FAILURE_SEND send, IN const PIPE_FAILU
     }
 
     // The marks go BEFORE the trigger (§4, §26.1, O1). A failed write sends anyway (§25.3).
-    if (send == PipeFailureSendVolatile)
+    if (kind == PipeFailureSendVolatile)
     {
         char line[PIPE_FAILURE_RECORD_SIZE + 1];
         PipeFailureRecordFormat(line, sizeof(line), &tell->Line);
@@ -2384,7 +2384,7 @@ static BOOL PipeFailureNoticeSend(IN PIPE_FAILURE_SEND send, IN const PIPE_FAILU
     g_PipeFailureNotice.Active = TRUE;
     g_PipeFailureNotice.Attempt = attempt;
     g_PipeFailureNotice.AttemptName = attemptName;
-    g_PipeFailureNotice.Volatile = (send == PipeFailureSendVolatile);
+    g_PipeFailureNotice.Volatile = (kind == PipeFailureSendVolatile);
     g_PipeFailureNotice.Failing = failing;
     g_PipeFailureNotice.AtBoot = atBoot;
     g_PipeFailureNotice.Deadline = GetTickCount64() + QREXEC_POWEROFF_CALL_WAIT_MS;
@@ -2451,7 +2451,7 @@ static BOOL PipeFailureAfterFailing(IN BOOL atBoot, IN BOOL notShown, IN DWORD v
         if (notShown)
             LogError("the pipe failure could not be shown in dom0; it is recorded here only, and the qube powers off");
         else
-            LogError("the pipe failure was told to dom0; the qube powers off");
+            LogError("the pipe failure's notice may have been shown in dom0; the qube powers off");
         StringCchPrintfW(reason, ARRAYSIZE(reason), L"Qubes Windows Tools: the qrexec agent could not open its pipe for programs "
                          L"inside the qube (step %d, error 0x%08lx); the qube is powered off.", step, error);
         if (PowerOffQube(reason))
@@ -2486,7 +2486,7 @@ static PIPE_FAILURE_SEND PipeFailureGateFailing(OUT PIPE_FAILURE_TELL *tell)
     DWORD restarted = PipeFailureRestarted(), told = 0, dirStatus, record = ERROR_GEN_FAILURE;
     ULONGLONG value = 0;
     BOOL inHand, ownFile, unkept = FALSE, spent;
-    PIPE_FAILURE_SEND send = PipeFailureSendNone;
+    PIPE_FAILURE_SEND kind = PipeFailureSendNone;
     const char *row;
 
     ZeroMemory(tell, sizeof(*tell));
@@ -2518,7 +2518,7 @@ static PIPE_FAILURE_SEND PipeFailureGateFailing(OUT PIPE_FAILURE_TELL *tell)
         else if ((ownFile || unkept) && !spent && PipeFailureMayResend(restarted, unkept))
         {
             row = "f6";
-            send = unkept ? PipeFailureSendVolatile : PipeFailureSendKept;
+            kind = unkept ? PipeFailureSendVolatile : PipeFailureSendKept;
         }
         else if ((ownFile || unkept) && !spent)
             row = "f7";
@@ -2528,23 +2528,23 @@ static PIPE_FAILURE_SEND PipeFailureGateFailing(OUT PIPE_FAILURE_TELL *tell)
     else if (dirStatus != ERROR_SUCCESS)
     {
         row = "f5 (state directory)";
-        send = PipeFailureSendVolatile;
+        kind = PipeFailureSendVolatile;
     }
     else if (lockState != PipeFailureLockAcquired)
     {
         row = "f3";
-        send = PipeFailureSendUnkept;
+        kind = PipeFailureSendUnkept;
     }
     else if (record == ERROR_ACCESS_DENIED)
     {
         LogError("a file that is not ours holds the record's name: this notice is not kept");
         row = "f4";
-        send = PipeFailureSendVolatile;
+        kind = PipeFailureSendVolatile;
     }
     else if (record != ERROR_SUCCESS && record != ERROR_FILE_NOT_FOUND && record != ERROR_INVALID_DATA)
     {
         row = "f5 (record unreadable)";
-        send = PipeFailureSendVolatile;
+        kind = PipeFailureSendVolatile;
     }
     else
     {
@@ -2569,14 +2569,14 @@ static PIPE_FAILURE_SEND PipeFailureGateFailing(OUT PIPE_FAILURE_TELL *tell)
             row = "f2s";
         if (PipeFailureRecordWrite(&tell->Line) == ERROR_SUCCESS)
         {
-            send = PipeFailureSendKept;
+            kind = PipeFailureSendKept;
             if (spent)
                 (void)HelloKeyDeleteValue(QREXEC_HELLO_KEY_ACKED);
         }
         else
         {
             row = "f5 (record write)";
-            send = PipeFailureSendVolatile;
+            kind = PipeFailureSendVolatile;
         }
     }
     // The agent holds the sender lock for the record step alone: notifhost takes it next (§5, §32).
@@ -2585,14 +2585,14 @@ static PIPE_FAILURE_SEND PipeFailureGateFailing(OUT PIPE_FAILURE_TELL *tell)
     if (dir)
         CloseHandle(dir);
     LogInfo("pipe failure (step %d, error 0x%lx): gate row %S", tell->Line.Step, tell->Line.Error, row);
-    return send;
+    return kind;
 }
 
 // A trigger pipe failure: start steps 1-6 at the hello, step 7 later. TRUE: self-end now.
 static BOOL PipeFailureFailing(IN BOOL atBoot)
 {
     PIPE_FAILURE_TELL tell;
-    PIPE_FAILURE_SEND send;
+    PIPE_FAILURE_SEND kind;
 
     if (g_PoweringOff)
         return FALSE;
@@ -2602,9 +2602,9 @@ static BOOL PipeFailureFailing(IN BOOL atBoot)
         LogInfo("pipe failure at step %d held until the notice in flight ends", g_PipeStartStep);
         return FALSE;
     }
-    send = PipeFailureGateFailing(&tell);
+    kind = PipeFailureGateFailing(&tell);
     g_PipeFailureEpisode = TRUE;
-    if (send != PipeFailureSendNone && PipeFailureNoticeSend(send, &tell, TRUE, atBoot))
+    if (kind != PipeFailureSendNone && PipeFailureNoticeSend(kind, &tell, TRUE, atBoot))
         return FALSE;
     // No send (f7, f8), or no sender (§25.5): nothing can have been shown.
     return PipeFailureAfterFailing(atBoot, TRUE, 1, tell.Line.Step, tell.Line.Error);
@@ -2620,7 +2620,7 @@ static void PipeFailureGateHealthy(void)
     DWORD restarted = PipeFailureRestarted(), dirStatus, record = ERROR_GEN_FAILURE;
     ULONGLONG value = 0, boot = 0;
     BOOL ownFile, unkept = FALSE, waiting;
-    PIPE_FAILURE_SEND send = PipeFailureSendNone;
+    PIPE_FAILURE_SEND kind = PipeFailureSendNone;
     const char *row = "h3";
 
     ZeroMemory(&tell, sizeof(tell));
@@ -2654,7 +2654,7 @@ static void PipeFailureGateHealthy(void)
         row = "h0";
     else if (waiting)
     {
-        send = unkept ? PipeFailureSendVolatile : PipeFailureSendKept;
+        kind = unkept ? PipeFailureSendVolatile : PipeFailureSendKept;
         if (record == ERROR_INVALID_DATA)
         {
             row = "h5";
@@ -2674,14 +2674,14 @@ static void PipeFailureGateHealthy(void)
     // The episode has ended (§6): Told goes, Restarted stays.
     if (g_HelloKey)
         (void)HelloKeyDeleteValue(QREXEC_HELLO_KEY_TOLD);
-    if (send == PipeFailureSendNone)
+    if (kind == PipeFailureSendNone)
     {
         if (strcmp(row, "h3") != 0)
             LogInfo("waiting pipe failure record: gate row %S", row);
         return;
     }
     LogInfo("waiting pipe failure record: gate row %S, its warning is sent", row);
-    if (!PipeFailureNoticeSend(send, &tell, FALSE, FALSE))
+    if (!PipeFailureNoticeSend(kind, &tell, FALSE, FALSE))
         LogError("the waiting record's warning waits for a start with a sender");
 }
 
@@ -2704,11 +2704,16 @@ static BOOL PipeFailureNoticeAct(void)
     }
     g_PipeFailureNotice.Active = FALSE;
 
-    // Positive evidence that dom0 showed nothing (§25.2): our own hooks, or the mark we wrote is gone.
+    // Positive evidence that dom0 showed nothing (§25.2): our own hooks, or the mark we wrote is gone. notifhost's ack of
+    // a volatile send takes AttemptUnkept WITH the memory-only copy Unkept, its failures take the mark alone: for a
+    // volatile send a gone mark is not-shown only while Unkept is still there.
     notShown = call.NotShown
-        || (call.Ended && call.AttemptWritten && HelloKeyGetQword(call.AttemptName, &value) == ERROR_FILE_NOT_FOUND);
+        || (call.Ended && call.AttemptWritten && HelloKeyGetQword(call.AttemptName, &value) == ERROR_FILE_NOT_FOUND
+            && (!call.Volatile
+                || RegQueryValueExW(g_HelloKey, QREXEC_HELLO_KEY_UNKEPT, NULL, NULL, NULL, NULL) != ERROR_FILE_NOT_FOUND));
+    // The mark alone: a not-shown memory-only copy stays for the rest of the boot (O1).
     if (call.NotShown && call.AttemptWritten)
-        HelloKeyReleaseAttempt(call.AttemptName, call.Attempt, call.Volatile ? QREXEC_HELLO_KEY_UNKEPT : NULL);
+        HelloKeyReleaseAttempt(call.AttemptName, call.Attempt, NULL);
 
     // Deleter 3 (§5): dom0 acknowledged it and notifhost's delete of the record failed.
     if (HelloKeyGetQword(QREXEC_HELLO_KEY_ACKED, &value) == ERROR_SUCCESS && value == call.Attempt)
