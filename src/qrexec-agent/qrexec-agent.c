@@ -100,7 +100,7 @@ typedef struct _PIPE_FAILURE_NOTICE_CALL
     HANDLE Wrapper;           // the wrapper serving it, once started and tracked; NULL otherwise
     BOOL Ended;               // nothing more can come of it: refused, not started, or its wrapper exited
     BOOL NotShown;            // positive evidence that dom0 did not show it (§4 corrections 6 and 7)
-    BOOL Refused;             // dom0 refused it: a policy decision, never retried (§33)
+    BOOL Refused;             // dom0's daemon refused it - a policy denial or another refusal, never told apart here; never retried (§33)
     BOOL Retry;               // a resend (§33): the failure's action was taken at its first call's end
     ULONGLONG Attempt;        // the attempt id passed to notifhost
     const WCHAR *AttemptName; // the value it was written to: Attempt (kept) or AttemptUnkept (§26.1)
@@ -2432,7 +2432,11 @@ static BOOL PipeFailureNoticeSend(IN PIPE_FAILURE_SEND kind, IN const PIPE_FAILU
     if (status != ERROR_SUCCESS)
     {
         // Nothing reached dom0: not shown (§25.2, the trigger send failed).
-        LogError("the pipe-failure notice was not sent (error 0x%lx)", status);
+        // Past the tenth resend the retry's own WARNING has stopped, and so does this line (§33: every 30 s).
+        if (g_PipeFailureRetry.Count <= 10)
+            LogError("the pipe-failure notice was not sent (error 0x%lx)", status);
+        else
+            LogVerbose("the pipe-failure notice was not sent (error 0x%lx)", status);
         g_PipeFailureNotice.Ended = g_PipeFailureNotice.NotShown = TRUE;
         if (request && !taken)
         {
@@ -2444,7 +2448,10 @@ static BOOL PipeFailureNoticeSend(IN PIPE_FAILURE_SEND kind, IN const PIPE_FAILU
         free(cmd);
         return TRUE;
     }
-    LogInfo("pipe-failure notice sent to dom0 (request %S, attempt %016I64x): %s", g_PipeFailureNotice.RequestId, attempt, summary);
+    if (g_PipeFailureRetry.Count <= 10)
+        LogInfo("pipe-failure notice sent to dom0 (request %S, attempt %016I64x): %s", g_PipeFailureNotice.RequestId, attempt, summary);
+    else
+        LogVerbose("pipe-failure notice sent to dom0 (request %S, attempt %016I64x)", g_PipeFailureNotice.RequestId, attempt);
     return TRUE;
 }
 
@@ -2777,7 +2784,7 @@ static BOOL PipeFailureNoticeAct(void)
     if (g_PoweringOff)
         return FALSE;
     if (call.Refused)
-        LogWarning("the pipe-failure notice was refused by dom0's policy: not sent again");
+        LogWarning("the pipe-failure notice was refused by dom0: not sent again");
     else if (notShown)
     {
         DWORD delay = g_PipeFailureRetryMs[(g_PipeFailureRetry.Count < 9) ? g_PipeFailureRetry.Count : 9];
@@ -2813,7 +2820,13 @@ static DWORD PipeFailureWaitTimeout(IN DWORD timeout)
 {
     ULONGLONG now = GetTickCount64(), until;
 
-    if (g_PipeFailureNotice.Active && !g_PipeFailureNotice.Ended && g_PipeFailureNotice.AtBoot)
+    // Powering off, nothing more is acted on (and an ended call would never clear).
+    if (g_PoweringOff)
+        return timeout;
+    // A call that ended without the loop waking (a trigger send that failed at once) is acted on now.
+    if (g_PipeFailureNotice.Active && g_PipeFailureNotice.Ended)
+        return 0;
+    if (g_PipeFailureNotice.Active && g_PipeFailureNotice.AtBoot)
         until = g_PipeFailureNotice.Deadline;
     else if (g_PipeFailureRetry.Armed && !g_PipeFailureNotice.Active)
         until = g_PipeFailureRetry.Due;
