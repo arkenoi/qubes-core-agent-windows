@@ -29,6 +29,7 @@
 #include <PathCch.h>
 #include <strsafe.h>
 #include <sddl.h>
+#include <aclapi.h>
 
 #include "qrexec-agent.h"
 
