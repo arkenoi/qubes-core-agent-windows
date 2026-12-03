@@ -64,6 +64,7 @@
 // every stage entry, so a hello during an install is not the boot's first. notifhost reads and deletes values in it:
 // these names are a contract shared with notifhost.cpp and the installer.
 #define QREXEC_HELLO_BOOT_KEY      L"SOFTWARE\\Invisible Things Lab\\Qubes Tools\\QrexecHelloThisBoot"
+#define QREXEC_HELLO_BOOT_SUBKEY   L"QrexecHelloThisBoot"  // K under REG_CONFIG_KEY: only K is volatile
 #define QREXEC_HELLO_KEY_BOOT      L"Boot"      // QWORD: this boot's mark, written by K's creator
 #define QREXEC_HELLO_KEY_TOLD      L"Told"      // DWORD: the failure going on now has been taken in hand
 #define QREXEC_HELLO_KEY_RESTARTED L"Restarted" // DWORD: the boot's one restart is used; 2 = its notice was not shown, 1 = may have been (§26.1)

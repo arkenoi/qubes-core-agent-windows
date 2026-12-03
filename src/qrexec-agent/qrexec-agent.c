@@ -1809,10 +1809,21 @@ static BOOL PipeFailureHelloAtBoot(OUT HKEY *bootKey)
     ULONGLONG mark;
     FILETIME now;
     HKEY config;
+    HKEY parent;
     BOOL resuming;
 
-    status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, QREXEC_HELLO_BOOT_KEY, 0, NULL, REG_OPTION_VOLATILE,
-                             KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, NULL, bootKey, &disposition);
+    // THE PARENT PERSISTENT, ONLY K VOLATILE. RegCreateKeyExW creates every missing key of a path with the options it
+    // is given, so a volatile create of the full path on a qube without the Qubes Tools key made the configuration
+    // root itself volatile - gone at the next restart. The installer's copy of this did exactly that on every clean
+    // install (build-4.3.48.1657).
+    status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, REG_CONFIG_KEY, 0, NULL, REG_OPTION_NON_VOLATILE,
+                             KEY_CREATE_SUB_KEY | KEY_WOW64_64KEY, NULL, &parent, NULL);
+    if (status == ERROR_SUCCESS)
+    {
+        status = RegCreateKeyExW(parent, QREXEC_HELLO_BOOT_SUBKEY, 0, NULL, REG_OPTION_VOLATILE,
+                                 KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, NULL, bootKey, &disposition);
+        RegCloseKey(parent);
+    }
     if (status != ERROR_SUCCESS)
     {
         *bootKey = NULL;
