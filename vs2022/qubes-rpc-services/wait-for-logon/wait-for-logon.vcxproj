@@ -16,9 +16,11 @@
   <ItemGroup>
     <ClCompile Include="..\..\..\src\qubes-rpc-services\wait-for-logon\wait-for-logon.c" />
     <ClCompile Include="..\..\..\src\qubes-rpc-services\common\user-mismatch-notify.c" />
+    <ClCompile Include="..\..\..\src\qubes-rpc-services\common\qube-fatal.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\..\src\qubes-rpc-services\common\user-mismatch-notify.h" />
+    <ClInclude Include="..\..\..\src\qubes-rpc-services\common\qube-fatal.h" />
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <VCProjectVersion>16.0</VCProjectVersion>

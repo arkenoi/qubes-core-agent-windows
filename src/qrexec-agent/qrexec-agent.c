@@ -32,6 +32,7 @@
 #include <aclapi.h>
 
 #include "qrexec-agent.h"
+#include "../qubes-rpc-services/common/qube-fatal.h"
 
 #include <qrexec.h>
 #include <libvchan.h>
@@ -1771,32 +1772,6 @@ static void PipeFailureSenderUnlock(IN HANDLE mutex)
     CloseHandle(mutex);
 }
 
-// Powers the qube off (design V2). The ERROR lines that say why are already written; at boot the PV console that
-// copies them to dom0 starts after this service, so first wait - never longer than the bound - for it to take
-// them (docs/ADR-logging.md, 2026-12-02 item 6). FALSE: the power-off was refused, and the caller falls back.
-static BOOL PowerOffQube(IN const WCHAR *reason)
-{
-    DWORD status;
-
-    LogConsoleDrain(QREXEC_POWEROFF_CONSOLE_WAIT_MS);
-    status = EnablePrivilege(SE_SHUTDOWN_NAME);
-    if (status != ERROR_SUCCESS)
-    {
-        win_perror2(status, "EnablePrivilege(SeShutdownPrivilege) for the power-off");
-        return FALSE;
-    }
-    status = InitiateShutdownW(NULL, (LPWSTR)reason, 0,
-                               SHUTDOWN_POWEROFF | SHUTDOWN_FORCE_OTHERS | SHUTDOWN_FORCE_SELF | SHUTDOWN_GRACE_OVERRIDE,
-                               SHTDN_REASON_MAJOR_APPLICATION | SHTDN_REASON_MINOR_UNSTABLE);
-    if (status != ERROR_SUCCESS)
-    {
-        win_perror2(status, "InitiateShutdownW(power off)");
-        return FALSE;
-    }
-    LogInfo("power-off initiated: %s", reason);
-    return TRUE;
-}
-
 // The hello's half of "at boot" (design §3, §4, §25.1, O5): creates K. TRUE: this hello is the boot's first - K was
 // created now and no install stage is resuming - or K cannot be created at all (*bootKey NULL), which takes the hard
 // path too: without K there is no restart budget (§25.1). FALSE: K existed (an earlier hello of this boot, or the
@@ -2488,7 +2463,7 @@ static BOOL PipeFailureAfterFailing(IN BOOL atBoot, IN BOOL notShown, IN DWORD v
             LogError("the pipe failure's notice may have been shown in dom0; the qube powers off");
         StringCchPrintfW(reason, ARRAYSIZE(reason), L"Qubes Windows Tools: the qrexec agent could not open its pipe for programs "
                          L"inside the qube (step %d, error 0x%08lx); the qube is powered off.", step, error);
-        if (PowerOffQube(reason))
+        if (QubePowerOff(reason))   // design V2: the console drain, then the power-off (common/qube-fatal.c)
         {
             g_PoweringOff = TRUE;
             return FALSE;

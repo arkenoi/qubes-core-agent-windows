@@ -12,9 +12,11 @@
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="..\..\src\qrexec-agent\qrexec-agent.c" />
+    <ClCompile Include="..\..\src\qubes-rpc-services\common\qube-fatal.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\..\src\qrexec-agent\qrexec-agent.h" />
+    <ClInclude Include="..\..\src\qubes-rpc-services\common\qube-fatal.h" />
   </ItemGroup>
   <ItemGroup>
     <ResourceCompile Include="..\..\src\qrexec-agent\qrexec-agent.rc" />

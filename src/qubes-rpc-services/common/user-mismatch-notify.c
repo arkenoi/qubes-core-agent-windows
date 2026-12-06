@@ -128,8 +128,9 @@ static BOOL UserMismatchSentThisBoot(const WCHAR *id, LONG64 token)
 // line, not terminal, never failed:qubesdb. The calls themselves show it, so Marshal.PrelinkAll is no longer asked.
 // QUBESDB-FATAL: the gate's one site where a qubesdb failure is decided is the branch that sets $q, marked QUBESDB-FATAL
 // where it stands in QWT_DEFAULT_USER_GATE. The owner's action for it («a then b», 2026-11-28: the error to dom0 past
-// the notify-errors gate, then the qube powered off) is one shared place, designed elsewhere; that site calls it once it
-// exists. Until then: failed:qubesdb, exit 1.
+// the notify-errors gate, then the qube powered off) is common/qube-fatal.c QubesDbFatal, a C function; this site runs
+// in the detached PowerShell process and does NOT call it yet (register QUBESDBFATALNOTICEUNBUILT): failed:qubesdb,
+// exit 1.
 // A read that BLOCKS has no emitter at all: the process waits, and nothing reports it.
 #define QWT_REFUSED_USER_ENV L"QWT_REFUSED_USER"
 

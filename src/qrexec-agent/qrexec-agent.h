@@ -51,10 +51,6 @@
 // customer range as service-specific). It belongs to the family of the GUI watchdog's QGA_SVC_EXIT_*.
 #define QREXEC_SVC_EXIT_PIPE_RECOVERY 0x20514720UL
 
-// The longest the at-boot power-off waits for the PV console to take the ERROR lines that say why
-// (docs/ADR-logging.md, 2026-12-02 item 6). Never unbounded (owner 2026-12-02).
-#define QREXEC_POWEROFF_CONSOLE_WAIT_MS 10000
-
 // The longest the at-boot power-off waits for its notice call to end (design §34). A choice, not a measurement:
 // notifhost's own bounds add up to about 88 s from dom0's data-client connect, and this leaves room for the connect.
 #define QREXEC_POWEROFF_CALL_WAIT_MS 120000

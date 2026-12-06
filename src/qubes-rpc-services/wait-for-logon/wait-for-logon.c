@@ -39,6 +39,7 @@ BOOL g_mismatchSaid = FALSE;
 // NotifyUserMismatch, the loud half of a user mismatch, is shared with qrexec-wrapper since 2026-11-28 (owner N1):
 // ../common/user-mismatch-notify.c, moved there unchanged but for the reporting program's name.
 #include "../common/user-mismatch-notify.h"
+#include "../common/qube-fatal.h"
 
 BOOL CheckSession(DWORD	sessionId)
 {
@@ -320,9 +321,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrevInst, _In_ W
     if (!qdbUser && qdbFailed)
     {
         // QUBESDB-FATAL: the one site where wait-for-logon decides a qubesdb failure (the E line above
-        // says which read failed). The owner's action for it («a then b», 2026-11-28: the error to dom0
-        // past the notify-errors gate, then the qube powered off) is one shared place every component
-        // will call, designed elsewhere; this site calls it once it exists. Until then: no wait, exit 1.
+        // says which read failed). The owner's action for it («a then b», 2026-11-28): the error to dom0
+        // past the notify-errors gate, then the qube powered off - common/qube-fatal.c. It returns only
+        // when the power-off was refused: no wait, exit 1.
+        QubesDbFatal(L"wait-for-logon");
         return 1;
     }
     if (!qdbUser)
