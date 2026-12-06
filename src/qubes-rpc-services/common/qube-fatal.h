@@ -43,9 +43,9 @@ BOOL QubePowerOff(IN const WCHAR *reason);
 //   (a) «Always send the error about a qubesdb failure, skipping the qubesdb check for this one notice»: notifhost's
 //       one-shot, which reads no notify-errors gate, waited for up to QUBE_FATAL_NOTICE_WAIT_MS;
 //   (b) «Power the qube off»: QubePowerOff.
-// The caller has written the E line that says which read failed. It and this file's own E line reach dom0's console
-// log whatever happens to the notice. From a process with no user session the one-shot hands the notice to the
-// session, or queues it for the bridge's next start, so the power-off can come before dom0 shows it; the console log
-// is the record the power-off cannot overtake. program: the caller's name, a constant with no quote in it. Returns
-// only when the power-off was refused.
+// The caller has written the E line that says which read failed; both E lines are copied to dom0's console log, but
+// that copy is NOT guaranteed here: once the SCM has restarted QdbDaemon the console pipe stays busy and the copy is
+// lost (measured 2026-12-07, findings/issues.md CONSOLEBUSYAFTERQDBRESTART). From a process with no user session the
+// one-shot hands the notice to the session, or queues it for the bridge's next start, so the power-off can come before
+// dom0 shows it. program: the caller's name, a constant with no quote in it. Returns only when the power-off was refused.
 void QubesDbFatal(IN const WCHAR *program);
