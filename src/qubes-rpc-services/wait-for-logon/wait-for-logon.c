@@ -333,8 +333,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE hInst, _In_opt_ HINSTANCE hPrevInst, _In_ W
                    "'%s', as Linux qubes.WaitForSession does", g_expectedUser, qdbUser, qdbUser);
         NotifyUserMismatch(L"wait-for-logon", NULL, L"default-user-changed", L"QWTUSERCHANGED",
             L"App menu entries wait for a different account than dom0 named",
-            L"This qube waits for the default_user in its own qubesdb, which differs from the name dom0 sent with this call. If default_user was changed in dom0 while this qube runs, restart the qube.",
-            L"Cause: the name dom0 sent differs from this qube qubesdb default-user.");
+            L"Restart the qube from dom0 if default_user was changed while it ran.",
+            L"Cause: dom0 sent a name other than the default_user of this qube.");
     }
     g_expectedUser = qdbUser;
 

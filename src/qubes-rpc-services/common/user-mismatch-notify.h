@@ -27,13 +27,14 @@
 // Component.Id, so the route's once-per-boot record makes the first of them in a boot the one notice and answers
 // the other suppressed:duplicate (owner 2026-11-28, N1: «recommendations accepted»).
 // The restart sentence (audit F4): qrexec-daemon reads default_user when the qube starts, and qubesdb /default-user
-// is set then, so a change made while the qube runs reaches neither until the next start. The composed notice is
-// at most 563 bytes (qrexec-wrapper as reporter, a 54-character LogDir) of the route's 600.
+// is set then, so a change made while the qube runs reaches neither until the next start. NEXT and CAUSE follow the
+// other notices (owner 2026-12-06: the old text was «too long and out of style»): one action line naming the dom0
+// command, one short cause; the composed notice is shorter than the 563 bytes the old text took of the route's 600.
 #define QWT_USER_MISMATCH_ID     L"default-user-mismatch"
 #define QWT_USER_MISMATCH_CODE   L"QWTUSERMISMATCH"
 #define QWT_USER_MISMATCH_HEADER L"App menu entries start nothing in this qube"
-#define QWT_USER_MISMATCH_NEXT   L"They wait for the account that dom0 names as this qube default_user, and that account is not the one signed in here. Fix it in dom0 with qvm-prefs: set this qube default_user to the name of your Windows account. If you change it while this qube runs, restart the qube."
-#define QWT_USER_MISMATCH_CAUSE  L"Cause: default_user does not name the Windows account signed in to this qube."
+#define QWT_USER_MISMATCH_NEXT   L"In dom0: qvm-prefs QUBE default_user WINDOWS-ACCOUNT, then restart the qube."
+#define QWT_USER_MISMATCH_CAUSE  L"Cause: default_user is not the Windows account signed in."
 
 // Starts the product's error route (bin\qwt-notify-error.ps1, Send-QwtError) hidden and does not wait for it.
 // The notice is always sent as Component 'wait-for-logon' (the route's dedupe key is Component.Id); reporter
