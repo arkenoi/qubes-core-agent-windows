@@ -733,11 +733,31 @@ NTSTATUS FileCopyReparsePoint(IN const PWCHAR sourcePath, IN const PWCHAR target
         goto cleanup;
     }
 
-    status = FileCreateDirectory(targetPath);
-    if (!NT_SUCCESS(status))
+    // A reparse point is a directory OR a file, and the copy must be the same kind. An app execution alias
+    // (%LOCALAPPDATA%\Microsoft\WindowsApps\winget.exe and the rest) is a FILE; created here as a directory,
+    // it carried the right reparse data and could not be run - 'winget' is not recognized, by name or by full
+    // path, in every profile MoveUsers relocated (measured 2026-12-15 on win11r-qwt and a serviceable core).
+    // A non-directory target is created by FileOpen below (FILE_OPEN_IF). Its own IO_STATUS_BLOCK: iosb
+    // still holds the reparse data's length from FSCTL_GET_REPARSE_POINT, which FSCTL_SET_REPARSE_POINT uses.
     {
-        NtLog(TRUE, L"[!] FileCopyReparsePoint: FileCreateDirectory(%s) failed: %x\n", targetPath, status);
-        goto cleanup;
+        IO_STATUS_BLOCK attrIosb;
+        FILE_BASIC_INFORMATION sourceInfo;
+
+        status = NtQueryInformationFile(source, &attrIosb, &sourceInfo, sizeof(sourceInfo), FileBasicInformation);
+        if (!NT_SUCCESS(status))
+        {
+            NtLog(TRUE, L"[!] FileCopyReparsePoint: NtQueryInformationFile(%s) failed: %x\n", sourcePath, status);
+            goto cleanup;
+        }
+        if (sourceInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            status = FileCreateDirectory(targetPath);
+            if (!NT_SUCCESS(status))
+            {
+                NtLog(TRUE, L"[!] FileCopyReparsePoint: FileCreateDirectory(%s) failed: %x\n", targetPath, status);
+                goto cleanup;
+            }
+        }
     }
 
     status = FileOpen(&target, targetPath, TRUE, FALSE, FALSE);
