@@ -106,12 +106,36 @@ $script:RecommendedIds = @()
 
 # ------------------------------------------- which entries a fresh qube should have ENABLED
 #
-# NOT which are reported. Everything found is reported, always - see the note in Sweep. These
-# folders are the ones whose contents are system administration consoles rather than applications,
-# and the only thing they shape is the RECOMMENDED DEFAULT SELECTION this script writes to its log,
-# which an admin can hand to dom0 as `menu-items`. Availability is untouched.
+# NOT which are reported. Everything found is reported, always - see the note in Sweep. This decides
+# only the RECOMMENDED DEFAULT SELECTION this script writes to its log, which dom0's `qwt-ng` sets as
+# `menu-items` (and a template's `default-menu-items`). Availability is untouched.
 #
-# MEASURED on win11de-qwt (German 25H2, 26200.8037) 2026-10-07: the sweep below reported 38
+# THE DEFAULT IS SHORT, AS ON LINUX. Owner 2026-12-15: «we do not need this huge list as DEFAULT apps,
+# they need to be available for selection. it should be similar to linux: browser, file manager,
+# terminal (maybe 4 of them: elevated or not, cmd or powershell), notepad. Office programs if they
+# are in the qube.» An entry is in the default when the PROGRAM it starts is one of those, with no
+# arguments - the program's file name, never a displayed or folder name, so it holds on a localized
+# Windows. 64-bit PowerShell only: the SysWOW64 copy is the same terminal twice. Built-ins that
+# duplicate one (Run Terminal, Open File Manager), Store apps and everything else stay available.
+$script:DefaultAppExes = @(
+    'msedge.exe', 'firefox.exe', 'chrome.exe'                         # browser
+    'cmd.exe', 'powershell.exe'                                       # terminals
+    'notepad.exe'
+    'winword.exe', 'excel.exe', 'powerpnt.exe', 'outlook.exe', 'onenote.exe',
+    'msaccess.exe', 'mspub.exe', 'visio.exe', 'winproj.exe'           # Office
+)
+# Built-ins carry no shortcut to read; these are the ones in the default (the elevated terminals have
+# no shortcut at all; the rest appear only where the guest has no shortcut of its own). The file
+# manager is Qubes' own fixed `qubes-open-file-manager`, always emitted: Windows 11's File Explorer
+# shortcut does not name explorer.exe (measured 2026-12-15, the sc template's default came out
+# without one), and explorer.exe is not matched by program either, or a Windows 10 shortcut that
+# does name it would list the file manager twice.
+$script:DefaultBuiltinIds = @('edge', 'qubes-open-file-manager', 'cmd', 'cmd-admin', 'powershell', 'powershell-admin', 'notepad')
+# Store apps in the default, by AppUserModelID. Windows 11's Notepad is one, and where it is installed the built-in
+# Notepad yields to it by name (measured 2026-12-15 on a retail clone: the default came out without Notepad).
+$script:DefaultStoreAppIds = @('Microsoft.WindowsNotepad_8wekyb3d8bbwe!App')
+
+# HISTORY OF THE FIRST DEFAULT (2026-10-07), kept for the measurement. On win11de-qwt (German 25H2, 26200.8037) 2026-10-07: the sweep below reported 38
 # entries and TWENTY of them - more than half the menu - came from one Start Menu folder,
 # "Administrative Tools": Component Services, Computer Management, dfrgui, Disk Cleanup, Event
 # Viewer, iSCSI Initiator, Memory Diagnostics Tool, ODBC Data Sources (32-bit), ODBC Data Sources
@@ -128,17 +152,9 @@ $script:RecommendedIds = @()
 # twenty from the report, which also dropped them from dom0's AVAILABLE list, which meant nobody
 # could ever tick them in Settings -> Applications again. The owner rejected that, correctly: "you
 # silently dropped most of the apps and tell me that it is fine?" Availability is the user's choice
-# and this service does not get to make it. All of them are reported; the list below only decides
-# what the logged recommendation leaves OUT.
-#
-# The folder name is matched LITERALLY, which is correct on a localized Windows: the measurement
-# above is a German guest and its paths still read
-# "...\Start Menu\Programs\Administrative Tools\..." - Windows localizes the DISPLAYED folder
-# name through desktop.ini and leaves the directory name alone.
-$script:ExcludedMenuFolders = @(
-    'Administrative Tools'          # Win11, and Win10 1809+
-    'Windows Administrative Tools'  # the same folder's Win10 1703-1803 spelling
-)
+# and this service does not get to make it. All of them are reported. That first default left only
+# the Administrative Tools folder out - 27 of 46 entries on a fresh sc template - which the owner
+# found far too long (above).
 
 # Pure. Exactly what Emit-Entry will put on the wire for a value. dom0 decodes each line as ASCII
 # and DROPS the line if it is not, and reads at most 1024 bytes of it - see the header.
@@ -206,18 +222,14 @@ Function Get-QwtMenuRelativePath($fullPath, $basePath)
     return [System.IO.Path]::GetFileName($fullPath)
 }
 
-# Pure. Is this shortcut in a folder that holds system administration consoles rather than
-# applications? Only DIRECTORY components are considered - a file's own name never excludes it.
-Function Test-QwtMenuExcluded($relativePath)
+# Pure. Is a shortcut that starts $target with $arguments in the default set? By the program's file
+# name, with no arguments (Run, Control Panel and folder shortcuts start explorer or control WITH one).
+Function Test-QwtDefaultApp($target, $arguments)
 {
-    if (-not $relativePath) { return $false }
-    $parts = @($relativePath -split '[\\/]')
-    for ($i = 0; $i -lt ($parts.Count - 1); $i++) {
-        foreach ($ex in $script:ExcludedMenuFolders) {
-            if ($parts[$i] -eq $ex) { return $true }
-        }
-    }
-    return $false
+    if (-not $target -or "$arguments".Trim()) { return $false }
+    $t = [Environment]::ExpandEnvironmentVariables("$target")
+    if ($t -match '\\SysWOW64\\') { return $false }
+    return ($script:DefaultAppExes -contains ([System.IO.Path]::GetFileName($t).ToLowerInvariant()))
 }
 
 # Pure. The label the user sees. The folder prefix belongs in the desktop-entry ID, where it makes
@@ -292,9 +304,9 @@ Function ProcessLink($pathObj, $basepath)
         $desktopFileName = $relativePath.Replace(' ', '_').Replace('\','-')
         $linkBaseName = $desktopFileName.Replace('.lnk', '.desktop') # fixme: check if it's at the end of the string
 
-        $description = ''
+        $description = ''; $lnkTarget = ''; $lnkArgs = ''
         if ($WshShell) {
-            try { $description = $WshShell.CreateShortcut($pathObj.FullName).Description } catch { }
+            try { $lnk = $WshShell.CreateShortcut($pathObj.FullName); $description = $lnk.Description; $lnkTarget = $lnk.TargetPath; $lnkArgs = $lnk.Arguments } catch { }
         }
         $targetPath = "cmd.exe /c `"$($pathObj.FullName)`""
         # We send .LNK file hash as icon name since the name can't contain some characters that can be in a file path
@@ -316,8 +328,8 @@ Function ProcessLink($pathObj, $basepath)
         Emit-Entry $id 'Icon' $targetHash
         $script:EmittedIds[(Get-QwtIdKey $id)] = $true
         $script:EmittedNames[(Get-QwtNameKey $menuName)] = $true
-        # reported either way; only the RECOMMENDATION skips the administration folders
-        if (-not (Test-QwtMenuExcluded $relativePath)) { $script:RecommendedIds += (Get-QwtDesktopName $id) }
+        # reported either way; only the RECOMMENDATION is the short default set
+        if (Test-QwtDefaultApp $lnkTarget $lnkArgs) { $script:RecommendedIds += (Get-QwtDesktopName $id) }
     } catch {
         # One unreadable shortcut must not cost the user every other application.
         LogWarning "skipping shortcut '$($pathObj.FullName)': $($_.Exception.Message)"
@@ -506,7 +518,7 @@ Function SweepStoreApps()
 
             $script:EmittedIds[(Get-QwtIdKey $id)] = $true
             $script:EmittedNames[(Get-QwtNameKey $name)] = $true
-            $script:RecommendedIds += (Get-QwtDesktopName $id)
+            if ($script:DefaultStoreAppIds -contains $aumid) { $script:RecommendedIds += (Get-QwtDesktopName $id) }
         } catch {
             LogWarning "store app '$($a.AppID)' could not be reported: $($_.Exception.Message)"
         }
@@ -592,7 +604,7 @@ try {
         Emit-Entry $b.id 'Icon' $hash
         $script:EmittedIds[(Get-QwtIdKey $b.id)] = $true
         $script:EmittedNames[(Get-QwtNameKey $b.name)] = $true
-        $script:RecommendedIds += (Get-QwtDesktopName $b.id)
+        if ($script:DefaultBuiltinIds -contains $b.id) { $script:RecommendedIds += (Get-QwtDesktopName $b.id) }
     }
 } catch {
     LogWarning "built-in entries failed: $($_.Exception.Message)"
@@ -611,10 +623,10 @@ try {
 try {
     $rec = @($script:RecommendedIds | Sort-Object -Unique)
     $all = $script:EmittedIds.Count
-    if ($rec.Count -gt 0 -and $rec.Count -lt $all) {
-        LogInfo "MENU-RECOMMENDATION $($rec.Count) of $all reported entries are applications; the rest are system administration consoles. All $all stay AVAILABLE. For a clean default menu, in dom0: qvm-features <qube> menu-items '$($rec -join ' ')'  (or default-menu-items on its template, which new AppVMs inherit)"
+    if ($rec.Count -gt 0) {
+        LogInfo "MENU-RECOMMENDATION $($rec.Count) of $all reported entries are the default set (browser, file manager, terminals, Notepad, Office). All $all stay AVAILABLE. qwt-ng sets it in dom0; by hand: qvm-features <qube> menu-items '$($rec -join ' ')'  (or default-menu-items on its template, which new AppVMs inherit)"
     } else {
-        LogInfo "MENU-RECOMMENDATION all $all reported entries look like applications - no default selection needed"
+        LogInfo "MENU-RECOMMENDATION none of the $all reported entries is in the default set"
     }
 } catch {
     LogWarning "could not compose the menu recommendation: $($_.Exception.Message)"
